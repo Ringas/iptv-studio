@@ -25,6 +25,10 @@ class RuntimePruneTests(unittest.TestCase):
                'usr/local/lib/python3.13/lib-dynload/_ssl.so':b'elf',
                'usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so':b'elf',
                'usr/lib/apt/methods/http':b'not used',
+               'usr/lib/x86_64-linux-gnu/perl-base/unicore/To/Alphabetic.pl':b'perl unicode',
+               'usr/lib/x86_64-linux-gnu/security/pam_unix.so':b'pam module',
+               'usr/share/zoneinfo/right/Asia/Shanghai':b'leap second zone',
+               'usr/share/zoneinfo/Asia/Shanghai':b'timezone',
                'usr/local/lib/python3.13/lib-dynload/_testcapi.so':b'self-test',
                'usr/local/lib/python3.13/pydoc_data/topics.py':b'help topics',
                'usr/local/lib/python3.13/turtledemo/demo.py':b'Tk demo',
@@ -37,8 +41,7 @@ class RuntimePruneTests(unittest.TestCase):
                'usr/share/doc/pkg/copyright':b'license','usr/share/doc/pkg/LICENSE':b'license',
                'usr/share/doc/pkg/changelog.gz':b'build documentation',
                'usr/local/share/doc/ffmpeg/README.md':b'license references',
-               'etc/ssl/certs/ca-certificates.crt':b'CA',
-               'usr/share/zoneinfo/Asia/Shanghai':b'timezone'}
+               'etc/ssl/certs/ca-certificates.crt':b'CA'}
         for name,data in files.items():
             p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(data)
         (root/'usr/lib/x86_64-linux-gnu/libunused.so').symlink_to('libunused.so.1')
@@ -52,6 +55,9 @@ class RuntimePruneTests(unittest.TestCase):
             self.assertFalse((root/'usr/lib/x86_64-linux-gnu/libunused.so.1').exists())
             self.assertFalse((root/'usr/lib/x86_64-linux-gnu/libunused.so').is_symlink())
             self.assertFalse((root/'usr/lib/apt').exists())
+            for name in ('usr/lib/x86_64-linux-gnu/perl-base','usr/lib/x86_64-linux-gnu/security','usr/share/zoneinfo/right'):
+                self.assertFalse((root/name).exists(),name)
+            self.assertTrue((root/'usr/share/zoneinfo/Asia/Shanghai').exists())
             self.assertFalse((root/'usr/local/lib/python3.13/lib-dynload/_testcapi.so').exists())
             for name in ('pydoc_data','turtledemo','turtle.py','__hello__.py','__phello__','config-linux/python.o'):
                 self.assertFalse((root/'usr/local/lib/python3.13'/name).exists(),name)
