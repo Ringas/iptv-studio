@@ -40,6 +40,8 @@ def main(image, context):
         settings = state['settings']
         assert settings['minutes'] == 480 and settings['auto_probe'] and settings['probe_schedule_effective'] == {'mode': 'off'}
         assert settings['criteria'] == 'both' and settings['min_speed'] == 100 and settings['min_height'] == 720
+        # Effective public base follows the ephemeral host port; compare it separately.
+        assert settings.pop('public_base_effective') == base
         assert request('/live.m3u').startswith(b'#EXTM3U')
         assert b'playerDialog' in request('/')
         assert request('/hls.min.js')
@@ -68,7 +70,9 @@ def main(image, context):
         base = f'http://127.0.0.1:{port}'
         ready()
         docker('exec', name, 'python3', '-c', 'from pathlib import Path;assert Path("/app/data/restart-check").read_text()=="retained";assert Path("/app/data/hub.sqlite").is_file()')
-        assert json.loads(request('/api/state'))['settings'] == settings
+        restarted = json.loads(request('/api/state'))['settings']
+        assert restarted.pop('public_base_effective') == base
+        assert restarted == settings
         info = json.loads(docker('image', 'inspect', image))[0]
         print(f'镜像启动与重启验证通过；平台={info["Os"]}/{info["Architecture"]}；体积={info["Size"]} bytes')
     except Exception:
