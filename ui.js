@@ -16,6 +16,79 @@ function formatTime(value){
 function diagnosticText(value){
  return String(value??'').replace(/测速/g,'检测').replace(/测试时间/g,'检测时间').replace(/秒后测试/g,'秒后检测').replace(/测试目标/g,'检测目标').replace(/要测试的线路/g,'要检测的线路');
 }
+// Human-readable labels for decoded playback defects; unknown codes pass through.
+const ISSUE_LABELS={decode_failed:'解码失败',frozen:'画面定格',black:'黑屏',silent:'持续静音',
+  corruption:'花屏/损坏帧',decode_error:'解码损坏',no_audio:'无音频',av_desync:'音画不同步',
+  low_fps:'帧率过低'};
+function issueLabel(code){const label=ISSUE_LABELS[code];return label?label:String(code??'');}
+function issueList(codes){return (codes||[]).map(issueLabel).join('、');}
+// Schedule helpers shared by the settings panel and the per-source editor.
+const WEEKDAY_LABELS=['周一','周二','周三','周四','周五','周六','周日'];
+function scheduleRuleText(rule,subject='定时更新'){
+ if(!rule||rule.mode==='off')return subject+'已关闭';
+ if(rule.mode==='interval'){
+   const hours=Number(rule.hours||0);
+   return hours>0?'每 '+Number(hours.toFixed(4))+' 小时':subject+'已关闭';
+ }
+ if(rule.mode==='times'){
+   const days=Array.isArray(rule.days)?rule.days:[];
+   const times=(rule.times||[]).slice().sort();
+   const dayText=days.length===7?'每天':days.length===5&&[0,1,2,3,4].every(d=>days.includes(d))?'工作日':days.slice().sort().map(d=>WEEKDAY_LABELS[d]||('周'+(Number(d)+1))).join('、');
+   return (dayText||'未选星期')+' '+(times.join('、')||'未设时间');
+ }
+ return subject+'已关闭';
+}
+function validateScheduleRule(rule,label='更新计划',intervalLabel='更新间隔'){
+ if(!rule||rule.mode==='off')return {mode:'off'};
+ if(rule.mode==='interval'){
+   const hours=Number(rule.hours);
+   if(!Number.isFinite(hours)||hours<0||(hours>0&&hours<1/60)||hours>720)throw new Error(intervalLabel+'应为 1 分钟至 720 小时');
+   return hours>0?{mode:'interval',hours}:{mode:'off'};
+ }
+ if(rule.mode==='times'){
+   const days=[...new Set((rule.days||[]).map(Number))].filter(d=>Number.isInteger(d)&&d>=0&&d<=6).sort((a,b)=>a-b);
+   const times=[...new Set((rule.times||[]).filter(Boolean))].sort();
+   if(!days.length)throw new Error('请至少选择一个执行星期');
+   if(!times.length)throw new Error('请至少添加一个执行时间');
+   for(const value of times)if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(value))throw new Error('执行时间格式应为 HH:MM');
+   return {mode:'times',days,times};
+ }
+ throw new Error(label+'无效');
+}
+function readHoursField(id,label){
+ const raw=$(id).value.trim();
+ if(raw==='')throw new Error('请填写'+label+'（0 为关闭）');
+ const hours=Number(raw);
+ if(!Number.isFinite(hours))throw new Error(label+'应为数字');
+ return hours;
+}
+function nextRunPreview(rule){
+ if(!rule||rule.mode==='off')return 0;
+ const now=new Date();
+ if(rule.mode==='interval'){
+   const hours=Number(rule.hours||0);
+   return hours>0?Math.round(now.getTime()/1000+hours*3600):0;
+ }
+ if(rule.mode==='times'){
+   const days=new Set((rule.days||[]).map(Number)),times=(rule.times||[]).slice().sort();
+   if(!days.size||!times.length)return 0;
+   for(let offset=0;offset<8;offset++){
+     const day=new Date(now.getFullYear(),now.getMonth(),now.getDate()+offset);
+     if(!days.has((day.getDay()+6)%7))continue;
+     for(const value of times){
+       const match=/^(\d{1,2}):(\d{2})$/.exec(value);
+       if(!match)continue;
+       const candidate=new Date(day.getFullYear(),day.getMonth(),day.getDate(),Number(match[1]),Number(match[2]),0,0);
+       if(candidate.getTime()>now.getTime())return Math.round(candidate.getTime()/1000);
+     }
+   }
+ }
+ return 0;
+}
+function timeRowHTML(value,index){return `<div class="time-row"><input type="time" value="${esc(value||'')}" aria-label="执行时间 ${index}"><button type="button" class="time-remove" aria-label="移除执行时间 ${index}" title="移除这个时间点">×</button></div>`;}
+function relabelTimeRows(container){[...container.querySelectorAll('.time-row')].forEach((row,index)=>{const input=row.querySelector('input'),remove=row.querySelector('.time-remove');if(input)input.setAttribute('aria-label','执行时间 '+(index+1));if(remove)remove.setAttribute('aria-label','移除执行时间 '+(index+1));});}
+function setTimeRows(container,times){const list=Array.isArray(times)&&times.length?times:['06:00'];container.innerHTML=list.map((value,index)=>timeRowHTML(value,index+1)).join('');relabelTimeRows(container);}
+function readTimeRows(container){return [...container.querySelectorAll('input[type="time"]')].map(input=>input.value).filter(Boolean);}
 function notice(text){
  text=diagnosticText(text);
  const box=$('notice');
@@ -47,9 +120,13 @@ function applyHelp(root=document){
   ['#group','仅显示所选分组；选择全部分组恢复完整目录。'],
   ['#query','按频道名、直播平台或地址筛选。'],
   ['#clearPicks','清空已选项目，保留批量模式。'],
-  ['#defaultHours','单个订阅可在源管理中另设间隔或关闭更新。'],
-  ['#autoProbe','仅在定时更新成功后自动检测。'],
-  ['#strictMode','关闭后，检测只更新结果，不改变启停。超时、限流等未能验证的结果不重置手动选择。'],
+  ['#defaultHours','每隔多少小时更新一次订阅；填 0 关闭定时更新。'],
+  ['#probeScheduleMode','定时检测按固定间隔循环、按每周时间表，或关闭；与更新后检测相互独立。'],
+  ['#probeHours','固定间隔模式下每隔多少小时自动检测全部线路。'],
+  ['#autoProbe','仅在定时更新成功后自动检测本次更新的线路。'],
+  ['#addProbeScheduleTime','添加一个自动检测的时间点。'],
+  ['[data-probe-weekdays]','快速选择每天或工作日。'],
+  ['#publicBaseUrl','生成订阅、节目单、台标和中继链接时使用的对外地址；留空自动使用当前访问地址。'],
   ['#retryPlayer','重新连接当前线路并尝试播放。'],
   ['#logKind','切换要查看的记录类型，清除操作也只作用于该类型。'],
   ['#channelEdit','展开频道改名、分组、台标和节目单设置。'],
@@ -58,7 +135,7 @@ function applyHelp(root=document){
   ['#fields [name=group]','将频道及其线路移到所选分组；选自动分组可恢复智能分类。'],
   ['#fields [name=epg]','选择与本频道对应的节目表；保留自动匹配可由程序识别。'],
   ['#fields [name=target]','将本频道的线路归入所选频道；选保持独立可取消合并。'],
-  ['#fields [name=frequency]','跟随默认间隔、单独指定小时数，或关闭定时更新。'],
+  ['#fields [name=frequency]','跟随默认的更新间隔、自定义固定间隔，或关闭定时更新；更新仅刷新订阅内容，不检测线路。'],
   ['#fields [name=kind]','直播提供线路，节目单提供节目，台标订阅提供频道图片。'],
   ['#deleteSource','删除订阅及其已保存内容，原订阅文件不受影响。'],
   ['[data-unmerge]','将这个成员拆回独立频道，保留它的线路。'],
@@ -85,7 +162,7 @@ async function reload(live=false){
  syncLogoPreview();
  cardChannels=new Map(state.channels.map(c=>[c.name,c]));
  $('edition').textContent=state.preview?'预览模式':'本地工作区';
- $('edition').title=state.preview?'独立预览版：定时更新暂未运行，手动更新和检测仍可使用。':'当前运行的是正式工作区，定时更新按设置执行。';
+ $('edition').title=state.preview?'独立预览版：定时任务暂未运行，手动更新和检测仍可使用。':'当前运行的是正式工作区，定时更新与定时检测按设置执行。';
  if($('dialog').open)updateTitlePreview?.();
  if(!live)guideCache.clear();
  $('stats').innerHTML=[[state.exported,'已发布频道'],[state.lines,'已发布线路'],[state.channels.filter(c=>c.published_routes===1).length,'单线路频道'],[state.channels.filter(c=>c.published_routes>1).length,'多线路频道']].map(([v,k])=>`<div>${k}<strong>${v}</strong></div>`).join('');
@@ -103,11 +180,25 @@ async function reload(live=false){
  const cfg=state.settings,f=$('schedule').elements;
  renderAccess(state.password_mode);
  if(!settingsDirty){
+   const probeSchedule=cfg.probe_schedule_effective||{mode:'off'};
+   const probeMode=probeSchedule.mode==='times'?'times':probeSchedule.mode==='off'?'off':'interval';
+   f.hours.value=Number(((cfg.minutes||0)/60).toFixed(4));
+   $('probeScheduleMode').value=probeMode;
+   $('probeHours').value=probeSchedule.mode==='interval'?Number(probeSchedule.hours.toFixed(4)):Number(Number(cfg.probe_schedule_hours||24).toFixed(4));
+   const probeDays=probeSchedule.mode==='times'?probeSchedule.days:(cfg.probe_schedule_days||[0,1,2,3,4,5,6]);
+   document.querySelectorAll('#probeScheduleDays input[name="probe_day"]').forEach(box=>{box.checked=probeDays.includes(Number(box.value));});
+   setTimeRows($('probeScheduleTimes'),probeSchedule.mode==='times'?probeSchedule.times:(cfg.probe_schedule_times||['06:00','18:00']));
+   $('publicBaseUrl').value=cfg.public_base_url||'';
+   $('publicBaseUrl').placeholder='留空自动'+(cfg.public_base_effective?'：'+cfg.public_base_effective:'');
    f.probe_mode.value=probeModeChoice(cfg);f.criteria.value=cfg.criteria;f.min_height.value=cfg.min_height;f.min_speed.value=cfg.min_speed;
-   f.logo_beauty.value=cfg.logo_beauty||'off';f.hours.value=cfg.minutes/60;f.mode.value=cfg.mode;f.strict.checked=cfg.strict;f.auto_probe.checked=cfg.auto_probe;
+   f.logo_beauty.value=cfg.logo_beauty||'off';f.mode.value=cfg.mode;f.auto_probe.checked=cfg.auto_probe;f.relay_publish.checked=Boolean(cfg.relay_publish);
    updateCriteriaFields();
  }
- $('next').textContent=state.preview?'预览中暂停定时任务':cfg.next?'下次计划更新　'+formatTime(cfg.next):'定时更新已关闭';
+ const updateRule=cfg.schedule_effective||{mode:'off'};
+ $('next').textContent=state.preview?'预览中暂停定时任务':cfg.next?'下次计划更新　'+formatTime(cfg.next):updateRule.mode==='off'?'定时更新已关闭':'暂无启用订阅需要更新';
+ const probeRule=cfg.probe_schedule_effective||{mode:'off'};
+ const probeNext=cfg.probe_next||0;
+ $('probeNext').textContent=state.preview?'预览中暂停定时任务':probeRule.mode==='off'?'定时检测已关闭':probeNext?'下次定时检测　'+formatTime(probeNext):'下次定时检测　'+formatTime(nextRunPreview(probeRule));
 }
 const selections={lines:new Set(),channels:new Set()};
 function renderAccess(mode){
@@ -151,7 +242,7 @@ function hiddenRoute(r,restore){
  return `<div class="hidden-row hidden-route"><div>
    <div class="hidden-heading"><div class="hidden-name"><input type="checkbox" data-hidden-pick="${esc(addressKey)}" aria-label="选择 ${esc(r.label||r.name)} 的线路${esc(r.url)}"><b>${esc(r.label||r.name)}</b></div>
    <dl class="hidden-metrics"><div><dt>分辨率</dt><dd title="${esc(sizeText(test))}">${resolutionResult(test)}</dd></div>
-   <div><dt>速率</dt><dd class="metric">${speedResult(r.name,r)}</dd></div></dl></div>
+   <div><dt>码率</dt><dd class="metric">${speedResult(r.name,r)}</dd></div>${test.realtime_margin!=null?`<div><dt>实时余量</dt><dd class="metric">${test.realtime_margin} 倍</dd></div>`:''}</dl></div>
    <div class="hidden-meta"><small class="hidden-source">来源订阅：${esc(sources)}</small>
    <button type="button" class="address-link hidden-url" data-hidden-address="${esc(r.url)}" aria-label="展开完整地址：${esc(r.url)}" aria-expanded="false" aria-controls="infoPopup">${esc(shortStreamAddress(r.url))}</button></div>
    </div><button type="button" title="仅恢复这条线路，沿用原有启停和检测规则。" data-restore="${esc(addressKey)}">恢复此线路</button></div>`;
@@ -310,7 +401,7 @@ function selectionStatus(list){
    const action=button.dataset.bulk,target=lineView()?'线路':'频道';
    button.textContent=(action==='hide'?'隐藏':toggleText(action==='on'))+'所选';
    button.title=action==='hide'?`从目录和播放器订阅中隐藏所选${target}，可在隐藏管理中恢复。`:
-     lineView()?`手动${toggleText(action==='on')}所选线路，开启自动启停后，下次首测明确结果可替代此选择。`:`手动${toggleText(action==='on')}所选频道内的全部可见线路，开启自动启停后，下次首测明确结果可替代此选择。`;
+     lineView()?`手动${toggleText(action==='on')}所选线路，下次首测明确结果可替代此选择。`:`手动${toggleText(action==='on')}所选频道内的全部可见线路，下次首测明确结果可替代此选择。`;
    button.hidden=(action==='on'&&allOn)||(action==='off'&&!anyOn);
    button.disabled=changingBulk;
  }
@@ -361,7 +452,7 @@ function setSwitch(button,on,context='线路'){
 }
 function routeControl(r){
  const action=r.enabled?'off':'on',label=toggleText(action==='on');
- const source=r.mode==='auto'?'检测自动控制':'手动选择；开启自动启停时，下次首测明确结果可替代此选择';
+ const source=r.mode==='auto'?'检测自动控制':'手动选择；下次首测明确结果可替代此选择';
  const publication=r.publication_reason==='channel_disabled'?'频道已关闭发布，此线路未加入订阅。':r.publication_reason==='not_selected'?'仅发布最优线路，此线路作为备用。':'';
  return {action,title:`线路当前已${toggleText(r.enabled)}，点击${label}此线路。${source}。${publication}`};
 }
@@ -404,7 +495,7 @@ async function openPlayer(name,url,attempt=0){
  $('playerTitle').textContent=c.label;
  $('playerSource').textContent='线路'+(c.lines.indexOf(r)+1)+' · '+(r.platform||'来源未识别')+' · '+sourceNames(r)+(r.enabled?'':' · 已停用，仅试播');
  $('playerTitle').title=c.label+' · '+$('playerSource').textContent;
- $('playerLine').innerHTML=displayRoutes(c,'player').map(({r:line,i})=>`<option value="${esc(line.url)}">线路${i+1} · ${esc(line.platform||'来源未识别')} · ${line.enabled?'已启用':'已停用'} · ${esc(line.speed_display||'未测')}</option>`).join('');
+ $('playerLine').innerHTML=displayRoutes(c,'player').map(({r:line,i})=>`<option value="${esc(line.url)}">线路${i+1} · ${esc(line.platform||'来源未识别')} · ${line.enabled?'已启用':'已停用'} · 码率 ${esc(line.speed_display||'未测')}</option>`).join('');
  $('playerLine').value=r.url;
  $('playerLineControl').hidden=c.lines.length<2;
  $('playerStatus').textContent=attempt?'正在重新连接原始入口（'+attempt+'/2）…':'正在连接此线路…';$('retryPlayer').hidden=true;
@@ -599,10 +690,10 @@ function testBadge(owner,r,passLabel){
  return `<button type="button" class="metric-result ${tone}" title="点击查看检测详情" data-failure="${esc(r.url)}" data-owner="${esc(owner)}" aria-expanded="false" aria-controls="infoPopup">${esc(label)}</button>`;
 }
 function speedResult(owner,r){
- return testBadge(owner,r,r.test.speed==null?'速率未知':r.speed_display);
+ return testBadge(owner,r,(r.test.media_bitrate??r.test.speed)==null?'码率未知':r.speed_display);
 }
 function routeTableHead(group=''){
- const headers=[['group','分组名称'],['channel','频道名称'],['logo','台标'],['url','直播地址'],['guide','节目单'],['size','分辨率'],['speed','速率'],['control','线路状态']];
+ const headers=[['group','分组名称'],['channel','频道名称'],['logo','台标'],['url','直播地址'],['guide','节目单'],['size','分辨率'],['speed','码率'],['control','线路状态']];
  const head=headers.map(([k,t])=>`<th scope="col" class="col-${k}">${t}</th>`).join('');
  return `<thead><tr>${head}</tr></thead>`;
 }
@@ -619,8 +710,8 @@ function routeTable(rows,head){
 }
 function cardDetection(c){
  const preferred=defaultPlayRoute(c);
- const available=preferred?.enabled&&healthOf(preferred)==='pass'&&Number.isFinite(preferred.test?.speed);
- return `<div class="card-line-metric"><small>首选速率</small>${available?speedResult(c.name,preferred):metricText('暂无可用','unmeasured')}</div>`;
+ const available=preferred?.enabled&&healthOf(preferred)==='pass'&&Number.isFinite(preferred.test?.media_bitrate??preferred.test?.speed);
+ return `<div class="card-line-metric"><small>首选码率</small>${available?speedResult(c.name,preferred):metricText('暂无可用','unmeasured')}</div>`;
 }
 function channelCard(c){
  const preferred=defaultPlayRoute(c);
@@ -813,11 +904,15 @@ async function showPopup(button){
    $('popupTitle').textContent=(c.label||c.name)+' · 检测结果';
    const cfg=r.detection?.policy||state.settings,t=r.test,notes=(t.note||[]).filter(Boolean);
    let reason=r.assessment==='保留'?'通过':r.assessment;
-   if(reason==='速率未达标')reason+=`：${r.speed_display}，要求严格高于 ${cfg.min_speed} KB/s`;
+   if(reason==='速率未达标')reason+=`：实测码率 ${r.speed_display}，要求严格高于 ${cfg.min_speed} KB/s`;
+   if(reason==='实时余量不足')reason+=`：实测 ${t.realtime_margin??'—'} 倍，要求至少 ${cfg.realtime_margin??1.2} 倍`;
+   if(reason==='媒体异常')reason+=`：${issueList(t.media_issues)}`;
+   if(reason==='卡顿过多')reason+=`：预计卡顿 ${t.stall_seconds??'—'} 秒 / 观察 ${t.seconds??'—'} 秒，不允许卡顿`;
    if(reason==='分辨率未达标')reason+=`：${sizeText(t)}，要求高度至少 ${cfg.min_height} 像素`;
    if(reason==='分辨率未知')reason+=`：未能识别尺寸，要求高度至少 ${cfg.min_height} 像素`;
    const result=metricText(reason,speedTones.get(speedStatus(r.assessment)));
-   const details=[t.speed!=null?r.speed_display:'',playbackLabel(t),t.fallback?'已降档':'',t.httpStatus?'HTTP '+t.httpStatus:''].filter(Boolean);
+   const details=[t.speed!=null?'码率 '+r.speed_display:'',t.realtime_margin!=null?'实时余量 '+t.realtime_margin+' 倍':'',
+     t.media_issues?.length?'媒体异常 '+issueList(t.media_issues):'',t.stall_seconds!=null?'预计卡顿 '+t.stall_seconds+' 秒':'',playbackLabel(t),t.fallback?'已降档':'',t.httpStatus?'HTTP '+t.httpStatus:''].filter(Boolean);
    body.innerHTML=`${result}${details.length?`<p>${esc(details.join(' · '))}</p>`:''}${notes.length?`<p>${esc(diagnosticText(notes.join('；')))}</p>`:''}<small>检测时间</small><p>${esc(formatTime(t.at))}</p><small>线路地址</small><code>${esc(r.url)}</code>`;
  }else if(address){
    const line=c.lines.find(r=>r.url===address);
@@ -864,7 +959,7 @@ function renderFeeds(){
  $('feeds').innerHTML=sources.map(s=>`<article class="feed">
    <div class="feed-top">${sourceIcon(s.kind)}<div class="feed-title"><span class="feed-kind">${s.kind==='epg'?'节目单 · XMLTV':s.kind==='logo'?'台标 · JSON':'直播源 · M3U / TXT'}</span><h2>${esc(s.name)}</h2></div>${sourceToggle(s)}</div>
    <div class="feed-address"><small>订阅地址</small><p class="url">${esc(s.url)}</p></div>
-   <dl class="feed-facts"><div><dt>定时更新</dt><dd>${esc(sourceSchedule(s))}</dd></div><div><dt>资料优先级</dt><dd>${s.priority}</dd></div></dl>
+   <dl class="feed-facts"><div><dt>更新计划</dt><dd>${esc(sourceSchedule(s))}</dd></div><div><dt>资料优先级</dt><dd>${s.priority}</dd></div></dl>
    ${s.guide_urls?.length?`<details class="feed-guides"><summary>自带节目单 <span>${s.guide_urls.length}</span></summary>${s.guide_urls.map(url=>`<p class="url">${esc(url)}</p>`).join('')}</details>`:''}
    <div class="feed-bottom"><small><span class="feed-result-label">最近更新${s.updated?' · '+esc(formatTime(s.updated)):''}</span>${s.pending_update?'<span data-source-pending>等待更新 · 当前任务结束后执行</span>':esc(s.last||'尚未更新，保存后自动更新')}</small><div class="feed-actions"><button type="button" class="source-refresh" data-source-refresh="${s.id}" data-pending-update="${s.pending_update?1:0}" aria-label="更新 ${esc(s.name)}" title="更新 ${esc(s.name)} · 仅更新此订阅，不检测线路。" ${s.pending_update||refreshingSources.has(s.id)?'disabled':''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3a7 7 0 0 0 11.6-1"/></svg></button><button type="button" data-feed="${s.id}" aria-label="编辑 ${esc(s.name)}" >编辑订阅</button></div></div>
  </article>`).join('')||'<div class="source-empty"><h2>添加你的第一个订阅</h2><p>接入直播清单、节目单或台标，统一管理订阅。</p><button type="button" id="emptyAddSource" class="primary">添加订阅</button></div>';
@@ -872,33 +967,72 @@ function renderFeeds(){
  applyHelp($('feeds'));syncSourceActions(liveJob||{running:busy});
 }
 function sourceSchedule(s){
- const hours=s.interval_hours??state.settings.minutes/60;
- const plan=(s.interval_hours==null?'跟随默认 · ':'')+(hours?'每 '+Number(hours.toFixed(4))+' 小时':'定时更新已关闭');
+ const rule=s.schedule_effective||{mode:'off'};
+ const plan=(s.schedule_inherit?'跟随默认 · ':'')+scheduleRuleText(rule);
  if(state.preview&&s.next_update)return plan+' · 预览中暂停调度';
  return plan+(s.next_update?' · 下次更新 '+formatTime(s.next_update):'');
 }
 function editSource(id){
  const s=state.sources.find(x=>x.id===id)||{enabled:1,priority:10,kind:'playlist'};
- const mode=s.interval_hours==null?'inherit':s.interval_hours===0?'off':'custom';
+ const settings=state.settings||{};
+ const defaultRule=settings.schedule_effective||{mode:'off'};
+ const inherit=!s.id||s.schedule_inherit===true||(s.schedule_custom==null&&(s.interval_hours==null));
+ let custom=null;
+ if(s.schedule_custom)custom=s.schedule_custom;
+ else if(!inherit&&s.interval_hours!=null)custom=s.interval_hours>0?{mode:'interval',hours:s.interval_hours}:{mode:'off'};
+ // Update plans are interval-only; legacy weekly rules fall back to the default cadence until saved.
+ const legacyTimes=custom?.mode==='times';
+ const frequency=inherit?'inherit':custom&&custom.mode==='off'?'off':'interval';
+ const initialHours=custom?.mode==='interval'?custom.hours:(settings.minutes?settings.minutes/60:8);
  const html=`<div class="source-intro">${sourceIcon(s.kind)}<p>连接直播、节目单或台标；保存后更新当前订阅；有任务运行时排队。</p></div>
  <section class="source-section"><h3>订阅信息</h3><div class="source-form-grid">
  <label>订阅名称<input name="name" required placeholder="例如：家庭直播源" value="${esc(s.name||'')}"></label>
  <label>内容类型<select name="kind"><option value="playlist">直播 · M3U / TXT</option><option value="epg" ${s.kind==='epg'?'selected':''}>节目单 · XMLTV / GZIP</option><option value="logo" ${s.kind==='logo'?'selected':''}>台标 · JSON</option></select></label>
  <label class="source-wide">订阅地址<input name="url" type="url" required placeholder="https://example.com/channels.m3u" value="${esc(s.url||'')}" spellcheck="false" autocomplete="off"><small id="sourceFormatHint"></small></label>
  </div></section>
- <section class="source-section"><h3>更新与优先级</h3><div class="source-form-grid">
- <label>定时更新<select name="frequency"><option value="inherit">跟随默认设置</option><option value="custom">按指定间隔更新</option><option value="off">关闭定时更新</option></select><small id="sourcePlanHint"></small></label>
- <label>资料优先级<input name="priority" type="number" step="1" required value="${esc(s.priority)}"><small>数值越小，频道资料越优先采用。</small></label>
- <label id="sourceHours" class="source-wide">更新间隔<span class="source-hours"><input name="hours" type="number" min="0.016666666666666666" max="720" step="any" required value="${esc(s.interval_hours||state.settings.minutes/60||6)}"><span>小时</span></span></label>
+ <section id="sourceScheduleSection" class="source-section"><h3>更新计划与优先级</h3><div class="source-form-grid">
+ <label>更新计划<select name="frequency"><option value="inherit">跟随默认设置</option><option value="interval">自定义更新间隔</option><option value="off">关闭定时更新</option></select><small id="sourcePlanHint"></small></label>
+ <label>资料优先级<input name="priority" type="number" step="1" required value="${esc(s.priority??10)}"><small>数值越小，频道资料越优先采用。</small></label>
+ <div id="sourceInterval" class="source-wide"><label>更新间隔<span class="source-hours"><input name="hours" type="number" min="0" max="720" step="any" value="${esc(initialHours)}"><span>小时</span></span></label><small>仅更新订阅内容，不检测线路；填 0 等同关闭定时更新。</small></div>
  </div></section>
  <footer class="source-editor-footer">${id?'<button type="button" id="deleteSource" class="source-delete">删除订阅</button>':'<span></span>'}<div><button type="button" id="cancelSource">取消</button><button type="submit" class="primary">保存订阅</button></div></footer>`;
  show(id?'编辑订阅':'添加订阅',html,async form=>{
    const f=form.elements;
-   return api('source',{id,name:f.name.value,kind:f.kind.value,url:f.url.value,priority:+f.priority.value,interval_hours:f.frequency.value==='inherit'?null:f.frequency.value==='off'?0:+f.hours.value});
+   let rule;
+   if(f.frequency.value==='inherit')rule=null;
+   else if(f.frequency.value==='off')rule={mode:'off'};
+   else{
+     if(!f.hours.value.trim())throw new Error('请填写更新间隔（0 为关闭）');
+     rule=validateScheduleRule({mode:'interval',hours:Number(f.hours.value)},'更新计划','更新间隔');
+   }
+   return api('source',{id,name:f.name.value,kind:f.kind.value,url:f.url.value,priority:+f.priority.value,schedule:rule});
  });
  $('dialog').classList.add('source-editor');$('apply').hidden=true;
  $('cancelSource').onclick=()=>$('dialog').close();
- const f=$('editor').elements;
+ const f=$('editor').elements,section=$('sourceScheduleSection');
+ function readSourceRule(){
+   if(f.frequency.value==='inherit')return null;
+   if(f.frequency.value==='off')return {mode:'off'};
+   if(!f.hours.value.trim())throw new Error('请填写更新间隔（0 为关闭）');
+   return {mode:'interval',hours:Number(f.hours.value)};
+ }
+ function updateSourcePlan(quiet){
+   const mode=f.frequency.value;
+   $('sourceInterval').hidden=mode!=='interval';
+   f.hours.disabled=mode!=='interval';
+   let text='';
+   try{
+     const rule=readSourceRule();
+     if(rule===null){const next=nextRunPreview(defaultRule);text='跟随默认：'+scheduleRuleText(defaultRule)+(next?' · 下次更新 '+formatTime(next):'');}
+     else if(rule.mode==='off')text='关闭定时更新；保存或点击刷新仍会更新。';
+     else{
+       const checked=validateScheduleRule(rule,'更新计划','更新间隔');
+       if(checked.mode==='off')text='关闭定时更新；保存或点击刷新仍会更新。';
+       else{const next=nextRunPreview(checked);text=(legacyTimes?'原每周时间表已统一为固定间隔 · ':'')+'每 '+Number(checked.hours.toFixed(4))+' 小时自动更新'+(next?' · 下次更新 '+formatTime(next):'');}
+     }
+   }catch(error){if(!quiet)text=error.message;}
+   $('sourcePlanHint').textContent=text;
+ }
  function showSourceFormat(){
    $('fields').querySelector('.source-intro .source-icon').outerHTML=sourceIcon(f.kind.value);
    f.url.placeholder=f.kind.value==='logo'?'https://example.com/logos.json':f.kind.value==='epg'?'https://example.com/guide.xml':'https://example.com/channels.m3u';
@@ -906,13 +1040,10 @@ function editSource(id){
  }
  f.kind.onchange=showSourceFormat;showSourceFormat();
  f.priority.title='同频道资料冲突时，优先使用数值较小的订阅。';
- f.frequency.value=mode;
- function showHours(){
-   f.hours.disabled=f.frequency.value!=='custom';$('sourceHours').hidden=f.hours.disabled;
-   const hours=state.settings.minutes/60;
-   $('sourcePlanHint').textContent=f.frequency.value==='inherit'?(hours?'当前默认每 '+hours+' 小时更新，可在设置页调整。':'默认定时更新已关闭。'):f.frequency.value==='off'?'关闭定时更新；保存或点击刷新仍会更新。':'按下方设置的小时数自动更新。';
- }
- f.frequency.onchange=showHours;showHours();
+ f.frequency.value=frequency;
+ f.frequency.onchange=()=>updateSourcePlan();
+ section.oninput=()=>updateSourcePlan();
+ updateSourcePlan(true);
  if(id)$('deleteSource').onclick=safely(async()=>{if(!confirm('删除这个订阅及其已保存内容？'))return;await api('delete',{id});$('dialog').close();await reload();});
 }
 function bindTitleLogo(key){
@@ -1030,7 +1161,10 @@ function editChannel(key){
 function detailMetrics(r){
  const metrics=[];
  if(r.test.opening&&r.assessment!=='保留')metrics.push(esc(playbackLabel(r.test)));
- if(r.test.speed!=null)metrics.push(metricText(r.speed_display,r.assessment==='保留'?'pass':'value'));
+ if(r.test.speed!=null)metrics.push(metricText('码率 '+r.speed_display,r.assessment==='保留'?'pass':'value'));
+ if(r.test.realtime_margin!=null)metrics.push(metricText(`实时余量 ${r.test.realtime_margin} 倍`,r.assessment==='实时余量不足'?'fail':'value'));
+ if(r.test.media_issues?.length)metrics.push(metricText('异常 '+r.test.media_issues.map(issueLabel).join('、'),'fail'));
+ if(r.test.stall_seconds!=null)metrics.push(metricText(`卡顿 ${r.test.stall_seconds} 秒`,r.assessment==='卡顿过多'?'fail':'value'));
  metrics.push('分辨率：'+resolutionResult(r.test,true));
  if(r.test.startup!=null)metrics.push(`${r.test.direct_history?'本轮总起播耗时':'首帧验证'} ${r.test.startup} 秒`);
  if(r.test.entry_retries!=null)metrics.push(`本轮入口重连 ${r.test.entry_retries} 次`);
@@ -1472,12 +1606,20 @@ const OPTION_HELP={
   continuous:'质量优先：每条线路直接连续检测，验证解码、直播推进与卡顿，通常耗时更长。'
  },
  criteria:{
-  speed:'速率须高于下方门槛，不限制画面高度。',
-  resolution:'画面高度须达到下方门槛，不限制速率。',
-  both:'速率须高于门槛，画面高度须达到门槛；两项缺一不可。'
+  speed:'HLS 按固定实时余量判定，直播收流按码率判定，码率须高于下方下限；不限制画面高度。',
+  resolution:'画面高度须达到下方门槛，不限制带宽条件。',
+  both:'HLS 按固定实时余量、直播收流按码率判定，码率下限与画面高度须同时达标。'
  },
  mode:{merge:'发布该频道所有已启用线路。',best:'仅发布排序第一的已启用线路，优先达标、稳定、高清与高速。'}
 };
+function readProbeScheduleRule(){
+ const mode=$('probeScheduleMode').value;
+ if(mode==='off')return {mode:'off'};
+ if(mode==='interval')return {mode:'interval',hours:readHoursField('probeHours','检测间隔')};
+ return {mode:'times',
+   days:[...document.querySelectorAll('#probeScheduleDays input[name="probe_day"]:checked')].map(box=>Number(box.value)),
+   times:readTimeRows($('probeScheduleTimes'))};
+}
 function updateCriteriaFields(){
  const f=$('schedule').elements;
  for(const [field,id] of [['probe_mode','probeModeHint'],['criteria','probeCriteriaHint'],['mode','publishModeHint'],['logo_beauty','logoBeautyHint']]){
@@ -1490,23 +1632,86 @@ function updateCriteriaFields(){
    for(const option of select.options)option.title=OPTION_HELP[field][option.value]||'';
  }
  for(const [row,input,unused] of [[$('speedRule'),f.min_speed,f.criteria.value==='resolution'],[$('heightRule'),f.min_height,f.criteria.value==='speed']]){
-   if(unused&&!input.validity.valid)input.value=state.settings[input.name];
+   if(unused&&!input.validity.valid)input.value=state?.settings?.[input.name]??input.value;
    row.hidden=unused;
    input.disabled=unused;
  }
+ const updatePreview=$('planPreview');
+ if(!state||!settingsDirty){updatePreview.textContent='';}
+ else{
+   try{
+     const rule=validateScheduleRule({mode:'interval',hours:readHoursField('defaultHours','更新间隔')},'更新计划','更新间隔');
+     updatePreview.textContent=rule.mode==='off'?'':'保存后下次更新 '+formatTime(nextRunPreview(rule));
+   }catch{updatePreview.textContent='';}
+ }
+ const mode=$('probeScheduleMode').value;
+ $('probeIntervalRow').hidden=mode!=='interval';
+ $('probeDaysRow').hidden=mode!=='times';
+ $('probeTimesRow').hidden=mode!=='times';
+ $('probeHours').disabled=mode!=='interval';
+ $('probeScheduleModeHint').textContent=mode==='times'?'按每周选定的日期与时间点自动检测全部线路。':mode==='off'?'关闭定时检测；仍可手动检测，更新后检测不受影响。':'按固定间隔循环自动检测全部线路。';
+ const preview=$('probePlanPreview');
+ if(!state||!settingsDirty||mode==='off'){preview.textContent='';return;}
+ try{
+   const rule=validateScheduleRule(readProbeScheduleRule(),'定时检测计划','检测间隔');
+   const next=nextRunPreview(rule);
+   preview.textContent=next?'保存后下次检测 '+formatTime(next):'';
+ }catch{preview.textContent='';}
 }
-$('schedule').oninput=()=>{
- settingsDirty=true;
- $('saveStatus').textContent='有未保存的更改';
- updateCriteriaFields();
-};
-$('schedule').onsubmit=safely(async e=>{
+function markSettingsDirty(){settingsDirty=true;$('saveStatus').textContent='有未保存的更改';}
+$('settings').addEventListener('input',event=>{
+ if(event.target.form!==$('schedule'))return;
+ markSettingsDirty();updateCriteriaFields();
+});
+function readPublicBase(){
+ const base=$('publicBaseUrl').value.trim();
+ if(!base)return '';
+ let parsed;
+ try{parsed=new URL(base);}catch{throw new Error('对外访问地址格式无效，例如 https://iptv.example.com');}
+ if(!/^https?:$/.test(parsed.protocol)||parsed.username||parsed.password||parsed.search||parsed.hash||(parsed.pathname&&parsed.pathname!=='/'))
+   throw new Error('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码');
+ return parsed.origin;
+}
+$('publicBaseUrl').oninput=()=>{$('publicBaseStatus').textContent='';};
+$('publicBaseForm').onsubmit=safely(async e=>{
  e.preventDefault();
- const form=e.target,f=form.elements,button=form.querySelector('[type=submit],.primary');
+ const button=$('savePublicBase');
  if(button.disabled)return;
  button.disabled=true;
  try{
-   const fields={probe_mode:f.probe_mode.value,hours:+f.hours.value,criteria:f.criteria.value,min_speed:+f.min_speed.value,min_height:+f.min_height.value,mode:f.mode.value,logo_beauty:f.logo_beauty.value,strict:f.strict.checked,auto_probe:f.auto_probe.checked};
+   const base=readPublicBase();
+   await api('settings',{public_base_url:base});
+   state.settings.public_base_url=base;
+   await reload();
+   $('publicBaseStatus').textContent=base?'已保存':'已保存 · 留空自动';
+   notice(base?'对外访问地址已保存，将用于订阅与中继链接。':'对外访问地址已清空，将自动使用当前访问地址。');
+ }finally{button.disabled=false;}
+});
+$('addProbeScheduleTime').onclick=()=>{
+ const list=$('probeScheduleTimes');
+ list.insertAdjacentHTML('beforeend',timeRowHTML('12:00',list.children.length+1));
+ relabelTimeRows(list);markSettingsDirty();updateCriteriaFields();
+};
+$('probeScheduleTimes').addEventListener('click',event=>{
+ const button=event.target.closest('.time-remove');if(!button)return;
+ button.closest('.time-row').remove();relabelTimeRows($('probeScheduleTimes'));markSettingsDirty();updateCriteriaFields();
+});
+document.querySelectorAll('[data-probe-weekdays]').forEach(button=>button.onclick=()=>{
+ const work=button.dataset.probeWeekdays==='work';
+ document.querySelectorAll('#probeScheduleDays input[name="probe_day"]').forEach(box=>{box.checked=work?Number(box.value)<5:true;});
+ markSettingsDirty();updateCriteriaFields();
+});
+$('schedule').onsubmit=safely(async e=>{
+ e.preventDefault();
+ const form=e.target,f=form.elements,button=$('saveSettings');
+ if(button.disabled)return;
+ button.disabled=true;
+ try{
+   const updateRule=validateScheduleRule({mode:'interval',hours:readHoursField('defaultHours','更新间隔')},'更新计划','更新间隔');
+   const probeSchedule=validateScheduleRule(readProbeScheduleRule(),'定时检测计划','检测间隔');
+   const fields={hours:updateRule.mode==='off'?0:updateRule.hours,probe_schedule:probeSchedule,
+     probe_mode:f.probe_mode.value,criteria:f.criteria.value,min_speed:+f.min_speed.value,min_height:+f.min_height.value,
+     mode:f.mode.value,logo_beauty:f.logo_beauty.value,auto_probe:f.auto_probe.checked,relay_publish:f.relay_publish.checked};
    settingsDirty=false;
    try{await api('settings',fields);}catch(error){settingsDirty=true;throw error;}
    await reload();

@@ -46,7 +46,7 @@ def main():
     service.job.update(running=True,stop_queue=False,stop_line=False)
     service.run('probe',['http://fixture.test/a'])
    assert methods==[expected],(selected,methods)
-   assert service.job['probe_policy']==dict(criteria='speed',min_speed=1,min_height=180)
+   assert service.job['probe_policy']==dict(criteria='speed',min_speed=1,min_height=180,realtime_margin=1.2,max_stall_ratio=0.0)
   import re
   html=(Path(__file__).parent/'index.html').read_text()
   select=re.search(r'<select id="probeMode"[^>]*>(.*?)</select>',html).group(1)

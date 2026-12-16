@@ -19,7 +19,7 @@ with patch.object(service,'config',side_effect=lambda c:{**original(c),'probe_mo
   prior=saved['https://fixture.test/live'];assert prior['speed']==GOOD['speed'] and modes[0]['mode']=='off',prior
   assert prior['last_attempt']['inconclusive'],prior
 
-clip=subprocess.check_output([os.environ['FFMPEG_BIN'],'-v','error','-f','lavfi','-i','color=c=blue:s=1280x720:r=12','-t','1','-c:v','libx264','-g','12','-f','mpegts','pipe:1'])
+clip=subprocess.check_output([os.environ['FFMPEG_BIN'],'-v','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-g','12','-c:a','aac','-f','mpegts','pipe:1'])
 entries=[];media=[];opened=0.;cooled=[]
 class Fixture(BaseHTTPRequestHandler):
  def log_message(self,*args):pass

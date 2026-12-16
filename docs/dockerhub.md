@@ -95,7 +95,7 @@ docker compose logs --tail=100 -f iptv-studio
 
 ## 访问设置
 
-默认使用可信局域网访问。可在「设置与订阅 → 管理台访问」设置密码，登录账号为 `admin`；也可用环境变量 `ADMIN_PASSWORD` 指定密码。
+默认使用可信局域网访问。可在「设置与订阅 → 访问控制」设置密码，登录账号为 `admin`；也可用环境变量 `ADMIN_PASSWORD` 指定密码。
 
 公网部署需配置 HTTPS 反向代理、管理员密码及 `ALLOW_PUBLIC_ACCESS: "1"`；使用 `PUBLIC_BASE_URL` 指定对外地址。请勿把家庭订阅或凭证写入公开说明。
 

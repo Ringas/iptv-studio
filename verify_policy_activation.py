@@ -62,20 +62,25 @@ def main():
    assert rows[urls['on']]['mode']=='on' and rows[urls['off']]['mode']=='off'
    save(2000,2160);stable=snapshot(rows)
    for pending in [{'httpStatus':429,'quality':'未能验证','deferred':True,'note':['limited']},{'quality':'未能验证','retryable':False,'note':['request timeout']}]:
-    run([urls['legacy']],pending);_,rows=state();assert snapshot(rows)==stable
+    run([urls['legacy']],pending);_,rows=state()
+    # Rate limiting is caused by our own probing, so it never retires a route;
+    # a request that cannot produce media does, under availability-first rules.
+    expected=stable if pending.get('httpStatus')==429 else None
+    if expected is not None:assert snapshot(rows)==expected
+    else:assert rows[urls['legacy']]['assessment']=='未能验证'
    seen=[]
    def changing_settings(url,*_):
     seen.append(service.job['probe_policy'].copy())
     if len(seen)==1:save(10,1)
     return record(speed=300)
    run([urls['legacy'],urls['slow']],changing_settings)
-   assert seen==[dict(criteria='both',min_speed=2000,min_height=2160)]*2
+   assert seen==[dict(criteria='both',min_speed=2000,min_height=2160,realtime_margin=1.2,max_stall_ratio=0.0)]*2
    _,rows=state()
    for key in ('legacy','slow'):
     assert rows[urls[key]]['assessment']=='速率未达标'
     assert not rows[urls[key]]['enabled']
    stable=snapshot(rows);service.init();_,rows=state();assert snapshot(rows)==stable
-   print('通过：保存不重算、新测使用新规则、保留既有结论、计划测定、429/超时保留、任务中途改规则与重启导出一致')
+   print('通过：保存不重算、新测使用新规则、保留既有结论、计划测定、429 保留启停、拿不到流即停用、任务中途改规则与重启导出一致')
   finally:server.shutdown();server.server_close();thread.join()
 
 if __name__=='__main__':main()

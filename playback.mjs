@@ -2,6 +2,7 @@ import {spawn} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {mediaFetch,responseFailure,upstreamFailureError} from './media-http.mjs';
 
+const STREAM_FORMATS=['HTTP-TS','HTTP-FLV'];
 const now=()=>performance.now()/1000;
 const round=n=>Math.round(n*100)/100;
 const unverified=message=>Object.assign(new Error(message),{unverified:true});
@@ -92,6 +93,191 @@ export function decodeFrames(buffer,continuous=false){
   });
 }
 
+// Deeper media inspection: the first-frame decoder above only proves a video
+// frame exists. Playable-but-broken streams need audio, freeze, black frame,
+// decode-error, mosaic and A/V sync evidence too. Every check reads only the
+// supplied buffer; no secondary URLs or devices are opened.
+function runMediaProbe(buffer,args,timeoutMs=5000){
+  return new Promise(resolve=>{
+    const ff=spawn(process.env.FFMPEG_BIN||'ffmpeg',['-hide_banner','-loglevel','info','-nostdin',
+      '-protocol_whitelist','pipe','-threads','1','-i','pipe:0',...args,'-f','null','-'],
+      {windowsHide:true,stdio:['pipe','ignore','pipe']});
+    let stderr='';
+    const timer=setTimeout(()=>ff.kill('SIGKILL'),timeoutMs);
+    ff.stdin.on('error',()=>{});
+    // Keep the head: showinfo/ashowinfo first-frame PTS must survive even when
+    // a long sample emits more than the tail window of decoder chatter.
+    ff.stderr.on('data',data=>{stderr=(stderr+data.toString()).slice(-262144);});
+    ff.on('error',()=>{clearTimeout(timer);resolve({code:-1,stderr});});
+    ff.on('close',code=>{clearTimeout(timer);resolve({code,stderr});});
+    ff.stdin.end(buffer);
+  });
+}
+function sumDurations(stderr,name){
+  let total=0,events=0;
+  for(const line of stderr.split('\n')){
+    const match=line.match(new RegExp(`${name}_duration:\\s*([\\d.]+)`));
+    if(match){total+=Number(match[1])||0;events++;}
+  }
+  return {seconds:Math.round(total*100)/100,events};
+}
+// Per-segment review samples for full-window media-quality recheck.
+const REVIEW_LIMIT=512*1024,REVIEW_TOTAL=24*1024*1024;
+// A truncated TS sample cut at an arbitrary byte causes conceal errors when
+// concatenated with the next segment. Trim it at the last complete video PES
+// boundary (188-byte TS packets) so joins do not look like mosaic.
+function trimTsAtPes(sample,limit=REVIEW_LIMIT){
+  if(!sample||sample.length<188||sample[0]!==0x47)return null;
+  const end=Math.min(sample.length,limit);
+  let boundary=-1;
+  for(let o=0;o+188<=end;o+=188){
+    // Corrupt packets can lose sync bytes; keep scanning rather than dropping
+    // the whole sample (that corrupt segment is exactly what review must see).
+    if(sample[o]!==0x47)continue;
+    if(!(sample[o+1]&0x40))continue;
+    const afc=(sample[o+3]>>4)&3;
+    let p=o+4;
+    if(afc&2){if(p>=sample.length)continue;p+=1+sample[p];}
+    if(!(afc&1))continue;
+    if(p+4<=sample.length&&sample[p]===0&&sample[p+1]===0&&sample[p+2]===1){
+      const sid=sample[p+3];
+      if(sid>=0xe0&&sid<=0xef)boundary=o;
+    }
+  }
+  if(boundary>0)return sample.subarray(0,boundary);
+  // No usable PES boundary: fall back to whole TS packets so corrupted data is
+  // still reviewed instead of silently skipped.
+  return sample.subarray(0,Math.floor(end/188)*188);
+}
+// fMP4 segments (EXT-X-MAP) are fragmented MP4: top-level boxes such as
+// styp/sidx/moof/mdat. Cutting one at an arbitrary byte makes the demuxer fail
+// on a structurally invalid box, so keep only complete boxes and never split a
+// moof from its mdat. A single fragment larger than the 512KB budget is kept
+// whole (iff within this cap) so the review sample stays decodable.
+const FMP4_SAMPLE_CAP=4*1024*1024;
+function fmp4Boxes(sample){
+  const boxes=[];
+  let o=0;
+  while(o+8<=sample.length){
+    let size=sample.readUInt32BE(o);
+    const type=sample.toString('latin1',o+4,o+8);
+    if(size===1){
+      if(o+16>sample.length)break;
+      size=Number(sample.readBigUInt64BE(o+8));
+    }else if(size===0)size=sample.length-o;
+    if(size<8||o+size>sample.length)break;
+    boxes.push({type,offset:o,end:o+size});
+    o+=size;
+  }
+  return {boxes,complete:o===sample.length};
+}
+function trimFmp4AtBoxes(sample,limit=REVIEW_LIMIT){
+  if(!sample||sample.length<8)return null;
+  const {boxes}=fmp4Boxes(sample);
+  let best=null,firstMediaEnd=null;
+  for(const box of boxes){
+    if(box.type!=='mdat')continue;
+    if(firstMediaEnd===null)firstMediaEnd=box.end;
+    if(box.end<=limit)best=box.end;
+    else break;
+  }
+  if(best===null&&firstMediaEnd!==null&&firstMediaEnd<=FMP4_SAMPLE_CAP)best=firstMediaEnd;
+  return best===null?null:sample.subarray(0,best);
+}
+// Decode video and audio in ONE pass so their PTS share a common time base.
+// Two independent decoders produced incomparable first-frame timestamps, which
+// made an A/V-sync verdict unreliable; a single filtergraph fixes that.
+// If the sample has no audio track the graph fails to bind; retry video-only.
+const FILTERS={
+  withAudio:'[0:v:0]split=2[v1][v2];[v1]showinfo[vo];[v2]blackdetect=d=2:pix_th=0.02:picture_black_ratio_th=0.98[vb];[0:a:0]asplit=2[a1][a2];[a1]ashowinfo[ao];[a2]silencedetect=n=-50dB:d=2[ab]',
+  videoOnly:'[0:v:0]split=2[v1][v2];[v1]showinfo[vo];[v2]blackdetect=d=2:pix_th=0.02:picture_black_ratio_th=0.98[vb]'};
+const MAPS={withAudio:['[vo]','[vb]','[ao]','[ab]'],videoOnly:['[vo]','[vb]']};
+const NO_AUDIO=/Stream specifier ':a:0'|matches no streams|does not contain any stream/i;
+function avProbe(buffer,timeout,kind){
+  const args=['-filter_complex',FILTERS[kind]];
+  for(const map of MAPS[kind])args.push('-map',map);
+  return runMediaProbe(buffer,args,timeout);
+}
+export async function inspectMedia(buffer,continuous=false,options={}){
+  const timeout=options.timeout??(continuous?11000:7000);
+  let probe=await avProbe(buffer,timeout,'withAudio');
+  // Only a missing audio *stream* triggers the video-only retry. A failing
+  // audio decode with a present track must stay a real no_audio/bad-audio issue.
+  const noStream=NO_AUDIO.test(probe.stderr);
+  if(noStream)probe=await avProbe(buffer,timeout,'videoOnly');
+  const frames=[],timestamps=[],checksums=[],audioPts=[],frameDurations=[];let size=null;
+  for(const line of probe.stderr.split('\n')){
+    const match=line.match(/Parsed_showinfo[^\n]*\bn:\s*(\d+)[^\n]*\bpts_time:([^\s]+)[^\n]*\bs:(\d+)x(\d+)/);
+    if(match){
+      const pts=Number(match[2]);
+      size={width:+match[3],height:+match[4],source:'FFmpeg 实际解码帧'};
+      if(frames.length<16){frames.push({pts,index:+match[1]});timestamps.push(pts);}
+      const digest=line.match(/\bchecksum:([0-9A-Fa-f]+)/);
+      if(digest)checksums.push({pts,value:digest[1]});
+      const duration=line.match(/\bduration_time:([\d.]+)/);
+      if(duration){const value=Number(duration[1]);if(Number.isFinite(value)&&value>0&&frameDurations.length<4096)frameDurations.push(value);}
+      continue;
+    }
+    const a=line.match(/Parsed_ashowinfo[^\n]*\bpts_time:([^\s]+)/);
+    if(a)audioPts.push(Number(a[1]));
+  }
+  const advancing=timestamps.length>=3&&timestamps.every((pts,i)=>Number.isFinite(pts)&&(i===0||pts>timestamps[i-1]));
+  const decoded=probe.code===0&&size&&(!continuous||advancing);
+  // Median per-frame duration gives an fps estimate even when a review buffer
+  // joins several segments (page PTS may reset across joins).
+  let fps=null;
+  if(frameDurations.length>=3){
+    const sorted=frameDurations.slice().sort((a,b)=>a-b);
+    const median=sorted[sorted.length>>1];
+    if(median>0)fps=Math.round(100/median)/100;
+  }
+  // Identical frame checksums over >=1.2s of media time is a frozen picture.
+  let longest=0,runStart=null,runEnd=null,lastValue=null,lastPts=null;
+  for(const item of checksums){
+    if(item.value===lastValue&&Number.isFinite(item.pts)&&Number.isFinite(lastPts)){
+      runEnd=item.pts;
+    }else{runStart=item.pts;runEnd=item.pts;lastValue=item.value;}
+    if(Number.isFinite(runStart)&&Number.isFinite(runEnd))longest=Math.max(longest,runEnd-runStart);
+    lastPts=item.pts;
+  }
+  const freeze={seconds:Math.round(longest*100)/100,events:longest>=1.2?1:0,open:longest>=1.2};
+  const black=sumDurations(probe.stderr,'black');
+  // Mosaic / block corruption: concealed macroblocks or decode-level errors.
+  // Joining trimmed review samples can emit demuxer "Packet corrupt" at each
+  // join from continuity-counter resets; that is not picture corruption.
+  const conceal=(probe.stderr.match(/concealing\s+\d+\s+(?:DC|AC|MV)/gi)||[]).length;
+  const blockErrors=(probe.stderr.match(/error while decoding MB|mb_type .* too large|sub_mb_type .* out of range/gi)||[]).length;
+  const packetCorrupt=(probe.stderr.match(/Packet corrupt/gi)||[]).length;
+  const decodedCorrupt=/corrupt decoded frame/i.test(probe.stderr);
+  const corruption=conceal>0||blockErrors>0||decodedCorrupt||(!options.review&&packetCorrupt>0);
+  const silence=sumDurations(probe.stderr,'silence');
+  const audioOk=!noStream&&probe.code===0&&audioPts.length>=2;
+  const firstVideo=timestamps.find(Number.isFinite),firstAudio=audioPts.find(Number.isFinite);
+  const sync=Number.isFinite(firstVideo)&&Number.isFinite(firstAudio)?Math.round(Math.abs(firstVideo-firstAudio)*100)/100:null;
+  const audioSpan=audioPts.length>1?Math.max(...audioPts)-Math.min(...audioPts):0;
+  const issues=[];
+  if(!decoded)issues.push('decode_failed');
+  if(freeze.open)issues.push('frozen');
+  // pix_th=0.02 keeps genuine black (Y=16) detectable while dark scenes (Y>=31)
+  // no longer trigger; require 2s so a momentary fade cannot retire a route.
+  if(black.seconds>=2)issues.push('black');
+  if(corruption)issues.push('corruption');
+  if(!audioOk)issues.push('no_audio');
+  else if(silence.seconds>=Math.max(2,audioSpan*0.8))issues.push('silent');
+  // A/V offset is now measured in a single decoder pass. Flag only clear
+  // desync (>=1.5s): normal/encoder priming stays at ~0.02s, real desync ~2s.
+  if(audioOk&&sync!==null&&sync>=1.5)issues.push('av_desync');
+  // Slideshow-like streams (1-5fps) still change every frame, so freeze cannot
+  // catch them; use the decoded frame interval with a configurable floor.
+  const minFps=Number(process.env.IPTV_PROBE_MIN_FPS)||10;
+  if(fps!==null&&fps<minFps)issues.push('low_fps');
+
+  return {resolution:size,frames:frames.length,pts:timestamps,pts_advanced:advancing,
+    audio:{present:audioOk,frames:audioPts.length,pts:audioPts.slice(0,16),silence_seconds:silence.seconds},
+    freeze,black,corruption,conceal,blockErrors,packetCorrupt,fps,av_sync_seconds:sync,media_issues:issues,
+    evidence_state:decoded&&audioOk?'passed':'not_verified'};
+}
+
 // One continuous empty-buffer interval is one estimated stall, including tail
 // samples. Integer microseconds avoid inventing events at the 0.1s boundary.
 export class PlaybackBuffer {
@@ -127,7 +313,22 @@ export class PlaybackBuffer {
 }
 
 function probePolicy(){
-  return {criteria:'both',min_speed:100,min_height:720,...JSON.parse(process.env.IPTV_PROBE_POLICY||'{}')};
+  return {criteria:'both',min_speed:100,min_height:720,realtime_margin:1.2,...JSON.parse(process.env.IPTV_PROBE_POLICY||'{}')};
+}
+// An HLS sample is downloaded ahead of playback, so bytes/second only measures the
+// server's burst rate. Media seconds per download second is what playback actually
+// experiences: below 1 the buffer drains and the route cannot hold realtime.
+export function marginOf(mediaSeconds,download){
+  if(!Number.isFinite(mediaSeconds)||!Number.isFinite(download)||download<=0)return null;
+  return mediaSeconds/download;
+}
+// Prefer the margin whenever it was measured, and keep the absolute bitrate floor for
+// live transports (UDP/RTP/RTSP/RTMP) where the sample already runs at source rate.
+export function bandwidthOk(policy,margin,speed){
+  if(policy.criteria==='resolution')return true;
+  const floor=Number(policy.realtime_margin);
+  if(Number.isFinite(margin)&&Number.isFinite(floor)&&floor>0)return margin>=floor;
+  return Number.isFinite(speed)&&speed>policy.min_speed;
 }
 export function recoveryDecision(r){
   const policy=r.policy||probePolicy();
@@ -142,7 +343,7 @@ export function recoveryDecision(r){
   if(!r.advanced)reasons.push('live_not_verified');
   if(!r.decoded||!Number.isFinite(r.decoded_frames)||r.decoded_frames<3)reasons.push('decode_not_verified');
   if(policy.criteria!=='speed'&&(!Number.isFinite(r.height)||r.height<policy.min_height))reasons.push('height_below_threshold');
-  if(policy.criteria!=='resolution'&&(!Number.isFinite(r.speed)||r.speed<=policy.min_speed))reasons.push('speed_not_above_threshold');
+  if(!bandwidthOk(policy,r.realtime_margin,r.speed))reasons.push('realtime_margin_below_threshold');
   if(r.buffer_unsettled)reasons.push('buffer_gap_not_closed');
   return {eligible:reasons.length===0,reasons};
 }
@@ -170,7 +371,36 @@ async function observe(list,quick,headers,manifest,timing,progress){
   let lastDecision=null;
   let consecutiveMissing=0,verifiedNew=false;
   let decodeSamples=[],decodeBytes=0;
-  let resolution=null,firstReady=0,bytes=0,download=0,retries=0,gaps=0,segments=0,lastNew=now(),mediaStart=now();
+  // Review samples are grouped by init segment: TS needs none, while fMP4
+  // needs its EXT-X-MAP init once before the fragments. A map change starts a
+  // new group so each concatenated sample stays a valid decodable stream.
+  let reviewGroups=new Map(),reviewBytes=0,reviewState=null;
+  const initCache=new Map();
+  async function loadInit(map){
+    const cacheKey=map.url+(map.range?'@'+map.range:'');
+    if(initCache.has(cacheKey))return initCache.get(cacheKey);
+    let span=null;
+    if(map.range){
+      const m=map.range.match(/^(\d+)@(\d+)$/);
+      if(!m)throw unverified('初始化分片字节范围不完整');
+      span={start:+m[2],end:+m[2]+(+m[1])-1};
+    }
+    const data=await readMedia({url:map.url,span},headers,2*1024*1024);
+    if(data.bytes!==data.sample.length)throw unverified('初始化分片超出解码样本上限');
+    initCache.set(cacheKey,data.sample);
+    return data.sample;
+  }
+  function reviewGroup(groupKey,init){
+    let group=reviewGroups.get(groupKey);
+    if(!group){
+      group={key:groupKey,init:init||null,samples:[],bytes:0};
+      if(group.init){group.bytes+=group.init.length;reviewBytes+=group.init.length;}
+      reviewGroups.set(groupKey,group);
+    }
+    return group;
+  }
+  let resolution=null,mediaIssues=[],mediaQuality=null;
+  let firstReady=0,bytes=0,download=0,retries=0,gaps=0,segments=0,mediaSeconds=0,lastNew=now(),mediaStart=now();
   const window=Math.min(55,Math.max(24,3*list.target)),baseLimit=quick?Math.min(24,Math.max(6,2*list.target)):window;
   let limit=baseLimit,recovery=null;
   function startRecovery(){
@@ -179,12 +409,13 @@ async function observe(list,quick,headers,manifest,timing,progress){
       rechecking:process.env.IPTV_PROBE_RECHECK==='1',stalls,stall_seconds:stall,gaps,retries,
       advanced:newMedia&&verifiedNew,decoded:evidence.decode?.state==='passed'&&evidence.decode?.pts_advanced,
       decoded_frames:evidence.decode?.frames,height:resolution?.height,speed:download?bytes/(download*1000):0,
+      realtime_margin:marginOf(mediaSeconds,download),
       buffer_unsettled:state.is_starving||state.available_seconds<=0};
     lastDecision={...recoveryDecision(context),context};
     if(recovery){lastDecision.eligible=false;lastDecision.reasons.push('recovery_already_attempted');}
     if(!lastDecision.eligible)return false;
     recovery={state:'observing',trigger:lastDecision,started:now(),initialKeys:new Set(list.segments.map(key)),decoded:null,
-      initial:{seconds:round(now()-mediaStart),bytes,download,segments,stalls,stall_seconds:round(stall),gaps,retries}};
+      initial:{seconds:round(now()-mediaStart),bytes,download,media_seconds:round(mediaSeconds),segments,stalls,stall_seconds:round(stall),gaps,retries}};
     limit=now()-mediaStart+window;
     progress('短暂不稳 · 同会话完整复核，不重开入口');
     return true;
@@ -223,8 +454,44 @@ async function observe(list,quick,headers,manifest,timing,progress){
   // RFC 8216 section 6.3.4: changed playlists wait a target duration;
   // unchanged playlists wait half. Downloads/decoding already consume that wait.
   let reloadAt=mediaStart+list.target;
-  function result(quality){
+  // Full-window media review: one extra decode over the per-segment 512KB
+  // samples collected across the whole observation window. Without this the
+  // decoder only inspected the opening segment(s), so mid-window mosaic,
+  // black, freeze or silence could pass unnoticed.
+  async function reviewWindow(){
+    if(reviewState)return reviewState;
+    const groups=[...reviewGroups.values()].filter(g=>g.samples.length);
+    if(!groups.length)return reviewState={decoded:null,issues:[]};
+    const issues=[],decodedGroups=[];
+    let segments=0,fps=null,conceal=0,blockErrors=0,packetCorrupt=0;
+    let freeze={seconds:0,events:0,open:false},black={seconds:0,events:0},silence=0,sync=null;
+    for(const group of groups){
+      const decoded=await inspectMedia(Buffer.concat([...(group.init?[group.init]:[]),...group.samples]),false,{review:true,timeout:12000});
+      decodedGroups.push(decoded);
+      for(const issue of decoded.media_issues||[])if(!issues.includes(issue))issues.push(issue);
+      segments+=group.samples.length;
+      if(fps===null&&Number.isFinite(decoded.fps))fps=decoded.fps;
+      conceal+=decoded.conceal||0;blockErrors+=decoded.blockErrors||0;packetCorrupt+=decoded.packetCorrupt||0;
+      if((decoded.freeze?.seconds||0)>freeze.seconds)freeze=decoded.freeze;
+      if((decoded.black?.seconds||0)>black.seconds)black=decoded.black;
+      silence=Math.max(silence,decoded.audio?.silence_seconds||0);
+      if(Number.isFinite(decoded.av_sync_seconds)&&(sync===null||decoded.av_sync_seconds>sync))sync=decoded.av_sync_seconds;
+    }
+    for(const issue of issues)if(!mediaIssues.includes(issue))mediaIssues.push(issue);
+    mediaQuality=mediaQuality||{};
+    mediaQuality.window_review={segments,bytes:reviewBytes,groups:groups.length,
+      init_included:groups.some(g=>Boolean(g.init)),fps,issues,conceal,blockErrors,packetCorrupt,
+      freeze,black,silence_seconds:silence,av_sync_seconds:sync};
+    return reviewState={decoded:decodedGroups[0],issues};
+  }
+  async function result(quality){
+    await reviewWindow();
+    const margin=marginOf(mediaSeconds,download);
+    if(mediaIssues.length)quality='媒体异常';
     return {quality,seconds:round(now()-mediaStart),segments,bytes,speed:download?round(bytes/(download*1000)):null,
+      media_seconds:round(mediaSeconds),download_seconds:round(download),realtime_margin:margin===null?null:Math.round(margin*100)/100,
+      media_bitrate:mediaSeconds>0?Math.round(bytes/mediaSeconds/1000):null,
+      media_issues:mediaIssues,media_quality:mediaQuality,
       resolution,play_seconds:firstReady?round(now()-firstReady):0,stalls,stall_seconds:round(stall),advanced:newMedia,retries,gaps,note:notes,...diagnostics(),...(timing.pipeline?{handoff:{...handoff,observation_seconds:round(now()-mediaStart),decode_calls:decodeCalls,session_reused:Boolean(handoff)}}:{})};
   }
   for(;;){
@@ -266,22 +533,14 @@ async function observe(list,quick,headers,manifest,timing,progress){
     const recoveryFrame=recovery?.state==='observing'&&!recovery.decoded&&!recovery.initialKeys.has(last);
     const fresh=!initial.has(last),verifyFrame=!resolution||(fresh&&!verifiedNew)||recoveryFrame;
     let init=Buffer.alloc(0);
-    if(verifyFrame && seg.map){
-      let span=null;
-      if(seg.map.range){
-        const m=seg.map.range.match(/^(\d+)@(\d+)$/);
-        if(!m)throw unverified('初始化分片字节范围不完整');
-        span={start:+m[2],end:+m[2]+(+m[1])-1};
-      }
-      const data=await readMedia({url:seg.map.url,span},headers,2*1024*1024);
-      if(data.bytes!==data.sample.length)throw unverified('初始化分片超出解码样本上限');
-      init=data.sample;
-    }
+    if(verifyFrame && seg.map)init=await loadInit(seg.map);
+    // fMP4 review needs up to the full first fragment to trim at box boundaries.
+    const sampleLimit=verifyFrame||seg.map?4*1024*1024:REVIEW_LIMIT;
     const t=now();
     let data;
-    try{data=await readMedia(seg,headers,verifyFrame?4*1024*1024:0);}
+    try{data=await readMedia(seg,headers,sampleLimit);}
     catch(e){
-      if(e.unverified||[401,403,429,607].includes(e.httpStatus))throw e;
+      if(e.unverified||STREAM_FORMATS.includes(e.status)||[401,403,429,607].includes(e.httpStatus))throw e;
       if(/HTTP (404|410)/.test(e.message)){
         gaps++;
         if(++consecutiveMissing>=2)throw e;
@@ -295,18 +554,53 @@ async function observe(list,quick,headers,manifest,timing,progress){
         throw e;
       }
       retries++;await sleep(1500);
-      data=await readMedia(seg,headers,verifyFrame?4*1024*1024:0);
+      data=await readMedia(seg,headers,sampleLimit);
     }
     evidence.media={state:'passed',bytes:(evidence.media?.bytes||0)+data.bytes};
     const mediaReady=now();
     consecutiveMissing=0;bytes+=data.bytes;download+=mediaReady-t;
+    // Keep a bounded sample of every segment for the end-of-window review:
+    // TS is trimmed at video PES boundaries; fMP4 (EXT-X-MAP) is trimmed at
+    // complete moof+mdat box boundaries with its init kept once per map.
+    if(reviewBytes<REVIEW_TOTAL&&data.sample.length){
+      let part=null,groupKey='',groupInit=null;
+      if(data.sample[0]===0x47){
+        part=data.bytes<=REVIEW_LIMIT?data.sample:trimTsAtPes(data.sample,REVIEW_LIMIT);
+      }else if(seg.map){
+        try{
+          const candidate=trimFmp4AtBoxes(data.sample,REVIEW_LIMIT);
+          if(candidate&&candidate.length){
+            const mapKey=seg.map.url+(seg.map.range?'@'+seg.map.range:'');
+            const existing=reviewGroups.get(mapKey);
+            const init=existing?null:await loadInit(seg.map);
+            const addition=candidate.length+(init?init.length:0);
+            if(reviewBytes+addition<=REVIEW_TOTAL){
+              groupKey=mapKey;groupInit=init;part=candidate;
+            }
+          }
+        }catch{/* init unavailable: skip the review sample, decode path owns the error */}
+      }
+      if(part&&part.length){
+        const group=reviewGroup(groupKey,groupInit);
+        group.samples.push(part);group.bytes+=part.length;reviewBytes+=part.length;
+      }
+    }
     if(verifyFrame){
       decodeSamples.push(data.sample);decodeBytes+=data.sample.length;
       try{
         decodeCalls++;
-        const decoded=await decodeFrames(Buffer.concat([init,...decodeSamples]),!quick);
+        const decoded=await inspectMedia(Buffer.concat([init,...decodeSamples]),!quick);
         resolution=decoded.resolution;
-        evidence.decode={state:'passed',...decoded};
+        mediaIssues=decoded.media_issues;
+        mediaQuality={audio:decoded.audio,freeze:decoded.freeze,black:decoded.black,
+          corruption:decoded.corruption,conceal:decoded.conceal,blockErrors:decoded.blockErrors,
+          packetCorrupt:decoded.packetCorrupt,fps:decoded.fps,av_sync_seconds:decoded.av_sync_seconds};
+        if(!decoded.resolution||(!quick&&!decoded.pts_advanced)){
+          const error=unverified(!quick?'精测未取得至少 3 帧及严格推进的有效时间戳':'在抽样媒体中未解出视频帧');
+          error.decodeEvidence={state:'not_verified',...decoded};
+          throw error;
+        }
+        evidence.decode={state:decoded.evidence_state,...decoded};
         if(recoveryFrame)recovery.decoded=decoded;
         decodeSamples=[];decodeBytes=0;
       }catch(error){
@@ -316,7 +610,7 @@ async function observe(list,quick,headers,manifest,timing,progress){
         continue;
       }
       if((quick||timing.pipeline)&&Number(process.env.IPTV_PROBE_MIN_HEIGHT)>resolution.height){
-        return {...result('初检可播'),coarse_low:true};
+        return {...await result('初检可播'),coarse_low:true};
       }
       if(timing.pipeline&&!handoff){
         handoff={coarse_seconds:round(now()-mediaStart),reused_bytes:bytes,reused_decoded_frames:evidence.decode.frames,initial_sequence:list.segments[0]?.seq};
@@ -329,7 +623,7 @@ async function observe(list,quick,headers,manifest,timing,progress){
       if(fresh)verifiedNew=true;
     }
     const ready=now();
-    const bufferChange=syncBuffer(ready,seg.duration);segments++;
+    const bufferChange=syncBuffer(ready,seg.duration);segments++;mediaSeconds+=Number(seg.duration)||0;
     traceBuffer('segment_ready',{segment:seg.seq??segments,duration:seg.duration,
       decode_checked:verifyFrame,media_seconds:round(mediaReady-t),validation_seconds:round(ready-mediaReady),...bufferChange});
     if(!initial.has(last)){newMedia=true;lastNew=ready;}
@@ -340,7 +634,7 @@ async function observe(list,quick,headers,manifest,timing,progress){
   if(segments<2)throw unverified('仅取得一个可解码分片，连续性尚未验证');
   if(quick){
     if(!verifiedNew)throw unverified('快检观察期内未取得新的可解码分片，建议连续复测');
-    return result(gaps||retries||stalls?'可播但不稳':'初检可播');
+    return await result(gaps||retries||stalls?'可播但不稳':'初检可播');
   }
   if(!newMedia&&limit<3*list.target)throw unverified('分片周期较长，观察窗口内无法确认直播推进');
   if(!newMedia)throw new Error('观察期内直播清单没有新增可读分片');
@@ -349,17 +643,21 @@ async function observe(list,quick,headers,manifest,timing,progress){
   if(startRecovery())continue;
   if(recovery?.state==='observing'){
     const cleanBytes=bytes-recovery.initial.bytes,cleanDownload=download-recovery.initial.download;
+    const cleanMedia=mediaSeconds-(recovery.initial.media_seconds||0);
+    const margin=marginOf(cleanMedia,cleanDownload);
     const speed=cleanDownload?round(cleanBytes/(cleanDownload*1000)):null;
-    if(now()>=recovery.started+window&&recovery.decoded?.pts_advanced&&segments-recovery.initial.segments>=2&&(probePolicy().criteria==='resolution'||speed>probePolicy().min_speed)&&(probePolicy().criteria==='speed'||resolution?.height>=probePolicy().min_height)){
+    if(now()>=recovery.started+window&&recovery.decoded?.pts_advanced&&segments-recovery.initial.segments>=2&&bandwidthOk(probePolicy(),margin,speed)&&(probePolicy().criteria==='speed'||resolution?.height>=probePolicy().min_height)){
       recovery.state='passed';
       notes.push('初始观察有短暂缓冲不足，已在同一会话完成完整无异常窗口、多帧解码和新增分片复核');
-      return {...result('流畅'),bytes:cleanBytes,speed,segments:segments-recovery.initial.segments,
+      return {...await result('流畅'),bytes:cleanBytes,speed,media_seconds:round(cleanMedia),download_seconds:round(cleanDownload),
+        realtime_margin:margin===null?null:Math.round(margin*100)/100,
+        media_bitrate:cleanMedia>0?Math.round(cleanBytes/cleanMedia/1000):null,segments:segments-recovery.initial.segments,
         stalls:stalls-recovery.initial.stalls,stall_seconds:round(stall-recovery.initial.stall_seconds),
         retries:retries-recovery.initial.retries,gaps:gaps-recovery.initial.gaps,advanced:true};
     }
     recovery.state='failed';recovery.reason='完整窗口未取得全部达标证据，保留原冷却入口复测';
   }
-  return result(stalls||gaps||retries>=2?'可播但不稳':'流畅');
+  return await result(stalls||gaps||retries>=2?'可播但不稳':'流畅');
   }
 }
 
@@ -415,8 +713,11 @@ export async function playbackProbe(url,quick,headers,manifest,timing){
     return {...r,evidence:timing.evidence,method:mode,status:'保留',note:[...notes,...r.note]};
   }catch(e){
     if(timedOut(e))notes.push('请求超时，未能验证；不据此认定线路失效');
+    // A raw TS/FLV stream at the playlist address is a format signal, not a
+    // temporary network failure: the service may re-measure it with FFmpeg.
+    const formatOnly=STREAM_FORMATS.includes(e.status);
     const unknown=timedOut(e)||e.unverified||['非 HLS','特殊格式'].includes(e.status)||[401,403,429,607].includes(e.httpStatus);
-    const retryable=e.retryable===true||[408,425,500,502,503,504,607].includes(e.httpStatus)||(!e.httpStatus&&!e.unverified&&!['非 HLS','特殊格式'].includes(e.status));
-    return {...timing.observeFailure?.(e),evidence:timing.evidence,method:mode,quality:unknown?'未能验证':'暂时失败',status:unknown?'未能验证':'暂时失败',httpStatus:e.httpStatus,stage:e.stage,retryAfter:e.retryAfter,upstreamCooldown:e.upstreamCooldown,retryable,retry_deferred:e.retryDeferred,note:[...notes,e.message],seconds:round(now()-started)};
+    const retryable=!formatOnly&&(e.retryable===true||[408,425,500,502,503,504,607].includes(e.httpStatus)||(!e.httpStatus&&!e.unverified&&!['非 HLS','特殊格式'].includes(e.status)));
+    return {...timing.observeFailure?.(e),evidence:timing.evidence,method:mode,quality:(unknown||formatOnly)?'未能验证':'暂时失败',status:formatOnly?e.status:(unknown?'未能验证':'暂时失败'),httpStatus:e.httpStatus,stage:e.stage,retryAfter:e.retryAfter,upstreamCooldown:e.upstreamCooldown,retryable,retry_deferred:e.retryDeferred,...(e.upstreamCategory?{upstreamCategory:e.upstreamCategory}:{}),...(e.format?{format:e.format}:{}),note:[...notes,e.message],seconds:round(now()-started)};
   }finally{clearInterval(tick);delete timing.observeFailure;}
 }

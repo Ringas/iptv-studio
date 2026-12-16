@@ -7,7 +7,7 @@ vm.runInContext(js.slice(js.indexOf('function cardDetection'),js.indexOf('functi
 const line=(assessment,enabled=true,url=assessment,speed=200)=>({assessment,enabled,url,test:{speed}});
 const card=lines=>ctx.cardDetection({name:'fixture',lines});
 for(const lines of [[],[line('未测')],[line('待复测'),line('未能验证')],[line('速率未达标'),line('未测')],[line('保留',false)],[line('保留',true,'unknown',null)]]){
- assert(card(lines).includes('首选速率'));
+ assert(card(lines).includes('首选码率'));
  assert(card(lines).includes('暂无可用'));
  assert(!card(lines).includes('speed:'));
 }

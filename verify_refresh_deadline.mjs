@@ -12,7 +12,7 @@ assert.equal(playlistRefreshDecision(129,130,130),'finish');
 assert.throws(()=>playlistRefreshDecision(NaN,130,120));
 const dir=await mkdtemp(join(tmpdir(),'iptv-refresh-deadline-'));
 try{
- const r=spawnSync(process.env.FFMPEG_BIN||'ffmpeg',['-v','error','-f','lavfi','-i','color=c=blue:s=1280x720:r=12','-t','10','-c:v','libx264','-f','mpegts','pipe:1']);assert.equal(r.status,0,String(r.stderr));
+ const r=spawnSync(process.env.FFMPEG_BIN||'ffmpeg',['-v','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','10','-c:v','libx264','-c:a','aac','-f','mpegts','pipe:1'],{maxBuffer:64*1024*1024});assert.equal(r.status,0,String(r.stderr));
  await writeFile(join(dir,'clip.ts'),r.stdout);
  await writeFile(join(dir,'clock.mjs'),`let t=100,calls=0,mode='normal';export const now=()=>t;export function reset(m){t=100;calls=0;mode=m;}export const advance=s=>{t+=s;};export const count=()=>calls;export async function sleep(ms){calls++;t+=mode==='late'&&calls===1?35:Math.max(.000001,ms/1000-(mode==='early'?.0004:0));}`);
  await writeFile(join(dir,'media-http.mjs'),`export {responseFailure,upstreamFailureError} from ${JSON.stringify(new URL('./media-http.mjs',import.meta.url).href)};import {readFile} from 'node:fs/promises';import {advance} from './clock.mjs';export async function mediaFetch(url){advance(.005);const n=Number(new URL(url).pathname.slice(1));const response=globalThis.testCase==='limited'&&n===4?new Response('',{status:429,headers:{'Retry-After':'8'}}):new Response(await readFile(new URL('./clip.ts',import.meta.url)),{headers:{'Content-Type':'video/mp2t'}});Object.defineProperty(response,'url',{value:url});return response;}`);

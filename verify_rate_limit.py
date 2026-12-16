@@ -26,9 +26,12 @@ class RateLimitTest(unittest.TestCase):
             self.assertEqual(service.gateway_delay('http://gateway/2', True), 0)
             clock.return_value = 105
             self.assertEqual(service.gateway_delay('http://gateway/3', True), 0)
-            self.assertEqual(service.gateway_delay('http://gateway/4'), 6)
-            clock.return_value = 111
+            clock.return_value = 107.5
             self.assertEqual(service.gateway_delay('http://gateway/4', True), 0)
+            # The next distinct channel exceeds this provider's window budget.
+            self.assertEqual(service.gateway_delay('http://gateway/5'), service.PROBE_WINDOW)
+            clock.return_value = 107.5+service.PROBE_WINDOW
+            self.assertEqual(service.gateway_delay('http://gateway/5', True), 0)
 
     def test_scheduler(self):
         requests=[]

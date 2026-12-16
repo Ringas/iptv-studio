@@ -100,7 +100,9 @@ class EitTest(unittest.TestCase):
                 c.execute("insert into sources(name,kind,url,priority,enabled) values('DVB','playlist',?,1,1)",(base+'/feed',))
             service.run('refresh',None)
             with service.db() as c:
-                service.save_config(c,{**service.config(c),'strict':False})
+                # 自动启停固定启用：未检测的线路需人工启用后才发布。
+                c.execute("insert or replace into route_modes values(?,?,?)",('测试频道',base+'/master','on'))
+                c.execute("insert or replace into route_modes values(?,?,?)",('第二台',base+'/raw','on'))
             api=ThreadingHTTPServer(('127.0.0.1',0),StudioHandler)
             threading.Thread(target=api.serve_forever,daemon=True).start()
             try:

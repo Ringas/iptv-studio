@@ -49,6 +49,23 @@ export async function mediaFetch(address,options={}){
  throw Error('媒体重定向次数过多');
 }
 
+// Upstream gateways may answer HTTP 200 with a human-readable notice instead of a
+// manifest. These notices are not source failures: the route is still there, the
+// provider just refuses this request right now.
+const NOTICES=[
+ {pattern:/版权屏蔽|没有版权|节目播出调整|换个内容看看吧/i,category:'rights_blocked'},
+ {pattern:/开通[^，。；\s]{0,10}会员|会员即可|付费观看|订阅后观看/i,category:'paywall'},
+ {pattern:/不在官网公开列表|已下线|停止播出|频道不存在|not available in your (?:region|country)/i,category:'channel_offline'},
+];
+const MAX_NOTICE_LENGTH=400;
+function upstreamNotice(message){
+ const text=String(message||'').trim();
+ if(!text||text.length>MAX_NOTICE_LENGTH)return null;
+ if(/^[\[{<#]/.test(text))return null;
+ const found=NOTICES.find(item=>item.pattern.test(text));
+ return found?{upstreamCategory:found.category,note:text}:null;
+}
+
 // Decode only known error fields / explicit HTTP and cooldown phrases, never arbitrary numbers.
 export function upstreamFailure(body='',headers={},stage='entry',httpStatus){
  const get=name=>typeof headers.get==='function'?headers.get(name):headers[name];
@@ -69,11 +86,12 @@ export function upstreamFailure(body='',headers={},stage='entry',httpStatus){
  const hints=[...message.matchAll(/(?:暂停|冷却|等待|重试|停止探测)[^\d\n]{0,12}(\d+(?:\.\d+)?)\s*秒/g),...message.matchAll(/(\d+(?:\.\d+)?)\s*秒(?:内)?(?:暂停|停止|后重试|后再试|后恢复)/g)].map(m=>Math.ceil(Number(m[1]))+(code===429?1:0)).filter(Number.isFinite);
  const retryAfter=Math.max(delay(get('retry-after')),delay(object.retryAfter??object.retry_after??detail.retryAfter),0,...hints);
  const policy=/network policy|policy blocked|blocked by policy|网络策略|策略拦截/i.test(message);
- if(!code&&!retryAfter&&!policy)return null;
+ const notice=upstreamNotice(message);
+ if(!code&&!retryAfter&&!policy&&!notice)return null;
  const clean=String(message).replace(/https?:\/\/[^\s"<>]+/gi,'[地址]').replace(/\b(token|sign|auth|key|password)\s*[=:]\s*[^&\s"<>]+/gi,'$1=[已隐藏]').replace(/[A-Za-z0-9%_=-]{28,}/g,'[标识]').replace(/\s+/g,' ').trim().slice(0,300);
  return {httpStatus:code,retryAfter:retryAfter||undefined,upstreamCooldown:retryAfter>0,
-  retryable:code!==401&&(retryAfter>0||policy||[408,425,429,500,502,503,504,607].includes(code)||(code===403&&stage==='media')),
-  stage,note:clean||`上游返回 HTTP ${code}`};
+  retryable:!notice&&code!==401&&(retryAfter>0||policy||[408,425,429,500,502,503,504,607].includes(code)||(code===403&&stage==='media')),
+  stage,note:clean||`上游返回 HTTP ${code}`,...(notice?{upstreamCategory:notice.upstreamCategory}:{})};
 }
 export function upstreamFailureError(info){
  return Object.assign(new Error(info.note),info,{unverified:Boolean(info.upstreamCooldown||!info.httpStatus||[401,403,429,607].includes(info.httpStatus)),status:'未能验证'});

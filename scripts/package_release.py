@@ -19,7 +19,7 @@ def package(tag, destination):
     if rules[0] != "*" or any(not re.fullmatch(r"![A-Za-z0-9_.-]+", r) for r in rules[1:]):
         raise ValueError("Expected an explicit allowlist in .dockerignore")
     allowed = sorted(r[1:] for r in rules[1:])
-    if len(allowed) != len(set(allowed)) or not {'LICENSE', 'hls-LICENSE.txt', 'dual_probe.py', 'gateway-lease.mjs'} <= set(allowed):
+    if len(allowed) != len(set(allowed)) or not {'LICENSE', 'hls-LICENSE.txt', 'dual_probe.py', 'gateway-lease.mjs', 'relay.py', 'transport_probe.mjs'} <= set(allowed):
         raise ValueError('Runtime allowlist must include required modules and licenses')
     for name in allowed:
         if name.startswith((".", "verify", "test")) or name.endswith((".sqlite", ".db", ".log", ".m3u")):

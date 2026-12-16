@@ -17,6 +17,8 @@
 !ui.js
 !container-init.py
 !webplay.py
+!relay.py
+!transport_probe.mjs
 !hls.min.js
 !hls-LICENSE.txt
 !LICENSE

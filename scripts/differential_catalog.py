@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as temp:
    snapshots.append({'label':label,'channels':channels,'exports':{k:export(k,channels,'http://fixture.invalid/guide.xml') for k in ('m3u','txt','json')}})
  capture('initial')
  for criteria,speed,height in [('both',100,720),('speed',1000,720),('resolution',100,1080),('both',50,480)]:
-  service.edit('settings',dict(hours=0,mode='merge',strict=True,auto_probe=False,probe_mode='pipeline',criteria=criteria,min_speed=speed,min_height=height));capture(f'settings:{criteria}:{speed}:{height}')
+  service.edit('settings',dict(hours=0,mode='merge',auto_probe=False,probe_mode='pipeline',criteria=criteria,min_speed=speed,min_height=height));capture(f'settings:{criteria}:{speed}:{height}')
  for mode in ('off','on','auto'):
   service.edit('route',dict(name='ALPHA',url=items[0]['url'],mode=mode));capture('manual:'+mode)
  for speed,height in ((100,720),(100.001,720),(101,719),(101,720)):

@@ -9,7 +9,7 @@ const dir=await mkdtemp(join(tmpdir(),'iptv-recovery-trace-'));
 try{
  const ff=process.env.FFMPEG_BIN||'ffmpeg';
  const make=(duration)=>{
-  const r=spawnSync(ff,['-v','error','-f','lavfi','-i','color=c=blue:s=1280x720:r=40','-t',String(duration),'-c:v','libx264','-f','mpegts','pipe:1']);
+  const r=spawnSync(ff,['-v','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=40','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t',String(duration),'-c:v','libx264','-c:a','aac','-f','mpegts','pipe:1']);
   assert.equal(r.status,0,String(r.stderr));return r.stdout;
  };
  for(const [name,seconds] of [['normal',1],['initial',1.5],['tail',.925],['short',.5]])await writeFile(join(dir,name+'.ts'),make(seconds));
@@ -23,7 +23,7 @@ export async function mediaFetch(address){const n=Number(new URL(address).pathna
 }`);
  let source=await readFile(new URL('./playback.mjs',import.meta.url),'utf8');
  source=source.replace("import {setTimeout as sleep} from 'node:timers/promises';","import {sleep} from './clock.mjs';").replace('const now=()=>performance.now()/1000;',"import {now,advance} from './clock.mjs';");
- const decodeAnchor='const decoded=await decodeFrames(Buffer.concat([init,...decodeSamples]),!quick);';
+ const decodeAnchor='const decoded=await inspectMedia(Buffer.concat([init,...decodeSamples]),!quick);';
  assert(source.includes(decodeAnchor));
  source=source.replace(decodeAnchor,decodeAnchor+"if(globalThis.fixtureCase==='validation'&&fresh&&!verifiedNew)advance(.15);");
  await writeFile(join(dir,'playback.mjs'),source);

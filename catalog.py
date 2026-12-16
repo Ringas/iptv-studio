@@ -132,37 +132,57 @@ def speed_display(kbps):
     if kbps>=1024: return f'{kbps/1024:.2f} MB/s'
     return f'{kbps:.2f} KB/s'
 
+def bitrate_display(test):
+    # HLS bytes are prefetched in bursts, so bytes/second is not the stream bitrate.
+    # Prefer media bytes per media second; live transports already report source rate.
+    value=test.get('media_bitrate')
+    if value is None: value=test.get('speed')
+    return speed_display(value)
+
 # A failed attempt is evidence about this request, not a permanent source verdict.
 def classify_result(result):
     result=dict(result)
     result['evidence']={**{key:{'state':'not_verified'} for key in ('entry','manifest','media','decode','live','qualification')},**result.get('evidence',{})}
     code=result.get('httpStatus')
     notes=' '.join(map(str,result.get('note',[]))).lower()
-    if result.get('upstreamCooldown') and code!=429: category='upstream_cooldown'
+    # A gateway notice (rights window, paywall, channel offline) explains this request,
+    # not the route's quality: keep the previous assessment and never flip activation.
+    if result.get('upstreamCategory'):
+        category=result['upstreamCategory']
+    elif result.get('upstreamCooldown') and code!=429: category='upstream_cooldown'
     elif code==429: category='rate_limited'
     elif code==607 or any(word in notes for word in ('network policy','policy blocked','blocked by policy','网络策略','策略拦截')): category='network_restricted'
     elif code in (408,504) or any(word in notes for word in ('timeout','timed out','超时','etimedout','aborterror')): category='timeout'
     elif code in (401,403): category='access_denied'
     elif code in (404,410): category='not_found'
     elif code and code>=500: category='upstream_error'
+    elif result.get('status')=='HTTP-FLV' or result.get('format')=='flv': category='unsupported'
     elif result.get('quality') in ('暂时失败','未能验证'): category='unverified'
     elif result.get('status') in ('非 HLS','特殊格式'): category='unsupported'
     else: category=None
     if category:
         result['error_category']=category
         if category in ('network_restricted','timeout'):result.setdefault('retryable',True)
-        result['inconclusive']=category in ('rate_limited','network_restricted','timeout','upstream_cooldown')
+        result['inconclusive']=category in ('rate_limited','network_restricted','timeout','upstream_cooldown','rights_blocked','paywall','channel_offline') or result.get('format')=='flv'
     return result
 
+# Fixed playback thresholds: the UI no longer exposes tuning for these.
+# HLS keeps 20% realtime headroom; any estimated stall is a hard failure.
+REALTIME_MARGIN=1.2
+
 def qualification_policy(settings):
-    return {k:settings.get(k,default) for k,default in (('criteria','both'),('min_speed',100),('min_height',720))}
+    return {'criteria':settings.get('criteria','both'),'min_speed':settings.get('min_speed',100),
+            'min_height':settings.get('min_height',720),'realtime_margin':REALTIME_MARGIN,'max_stall_ratio':0.0}
 
 def policy_changed(test, settings):
     recorded=test.get('evidence',{}).get('qualification',{})
     if not all(k in recorded for k in ('criteria','min_speed','min_height')):return None
     current=qualification_policy(settings)
-    return recorded['criteria']!=current['criteria'] or any(recorded[k]!=current[k] for k in (
-        ('min_speed','min_height') if current['criteria']=='both' else ('min_speed',) if current['criteria']=='speed' else ('min_height',)))
+    keys=('min_speed','min_height') if current['criteria']=='both' else ('min_speed',) if current['criteria']=='speed' else ('min_height',)
+    if recorded['criteria']!=current['criteria'] or any(recorded[k]!=current[k] for k in keys):return True
+    # Records written before the margin gate existed keep their old verdict until re-probed.
+    if 'realtime_margin' in recorded and recorded['realtime_margin']!=current['realtime_margin']:return True
+    return 'max_stall_ratio' in recorded and recorded['max_stall_ratio']!=current['max_stall_ratio']
 
 def assessment_state(assessment):
     return 'passed' if assessment=='保留' else 'unmeasured' if assessment=='未测' else 'not_verified' if assessment in ('未能验证','暂时失败','待复测','历史结论未知') else 'failed'
@@ -186,6 +206,9 @@ def result_views(test, settings):
 
 def assess(test, settings):
     if test.get('inconclusive'):return '未能验证'
+    # Playback defects are hard failures: a stream that cannot be watched cleanly
+    # is not usable even when bitrate and resolution pass.
+    if test.get('media_issues'):return '媒体异常'
     if (test.get('grace') or test.get('stable_qualified')) and test.get('quality') in ('暂时失败','未能验证') and policy_changed(test,settings):
         return '未能验证'
     if test.get('pipeline'):
@@ -196,11 +219,23 @@ def assess(test, settings):
     elif test.get('seconds')!=8 or test.get('speed') is None:
         return test.get('status','未测')
     criteria=settings.get('criteria','both')
-    if criteria in ('speed','both') and test['speed']<=settings.get('min_speed',100): return '速率未达标'
+    if criteria in ('speed','both'):
+        margin=test.get('realtime_margin')
+        if margin is not None:
+            # Media seconds downloaded per second of transfer: the real playback margin.
+            if margin<REALTIME_MARGIN: return '实时余量不足'
+        elif test['speed']<=settings.get('min_speed',100): return '速率未达标'
     if criteria in ('resolution','both'):
         size=test.get('resolution') or {}
         if not size.get('height'): return '分辨率未知'
         if size['height']<settings.get('min_height',720): return '分辨率未达标'
+    span=float(test.get('seconds') or 0)
+    stalled=float(test.get('stall_seconds') or 0)
+    if span>0 and stalled>0:
+        # No stall tolerance: any buffering detected in a long window fails the
+        # route; a short quick sample only acts on obvious stalls (>=2s).
+        if stalled>=2 and span<20:return '卡顿过多'
+        if span>=20:return '卡顿过多'
     if test.get('pipeline') and not test.get('advanced'):return '未能验证'
     return '保留'
 
@@ -334,7 +369,7 @@ def build(sources, tests, overrides, route_modes=None, settings=None, profiles=N
             r['mode']=route_mode(r['members'],r['url'],route_modes)
             r.update(result_views(r['test'],settings or {}))
             r['assessment']=r['current_qualification']['assessment']
-            r['speed_display']=speed_display(r['test'].get('speed'))
+            r['speed_display']=bitrate_display(r['test'])
         c['lines']=sorted(c['lines'].values(), key=lambda r:(not route_enabled(r,settings or {}),quality_order(r,criteria)))
     visible=[]
     for c in channels.values():
@@ -355,8 +390,8 @@ def build(sources, tests, overrides, route_modes=None, settings=None, profiles=N
         for r in rows:
             if not r['url']:continue
             test=tests.get(r['url'],{})
-            r['test']={k:test[k] for k in ('speed','resolution','at','intermittent','note','quality','method','recent','startup','stalls','stall_seconds','seconds','bitrate','segments','grace','fallback','direct_history','entry_retries','opening','httpStatus','play_seconds','evidence','error_category','inconclusive','last_attempt') if k in test}
-            r['speed_display']=speed_display(test.get('speed'))
+            r['test']={k:test[k] for k in ('speed','media_bitrate','realtime_margin','media_seconds','download_seconds','media_issues','media_quality','stalls','stall_seconds','resolution','at','intermittent','note','quality','method','recent','startup','stalls','stall_seconds','seconds','bitrate','segments','grace','fallback','direct_history','entry_retries','opening','httpStatus','play_seconds','evidence','error_category','inconclusive','last_attempt') if k in test}
+            r['speed_display']=bitrate_display(test)
             r.update(result_views(test,settings or {}))
             r['assessment']=r['current_qualification']['assessment']
             r['mode']=route_mode(r.get('members',[r['name']]),r['url'],route_modes)
@@ -370,7 +405,9 @@ def build(sources, tests, overrides, route_modes=None, settings=None, profiles=N
     return result
 
 def route_enabled(route, settings):
-    return route['mode']=='on' or (route['mode']=='auto' and (not settings.get('strict',True) or route.get('activation_assessment',route['assessment'])=='保留'))
+    # Detection results always drive automatic activation; manual on/off stays
+    # available as an explicit override.
+    return route['mode']=='on' or (route['mode']=='auto' and route.get('activation_assessment',route['assessment'])=='保留')
 
 def selected(channels, settings):
     for channel in channels:
@@ -409,8 +446,15 @@ def export(kind, channels, guide):
             for r in c['lines']:
                 attrs={**r['attrs'],'group-title':c['group'],'tvg-id':c['epg'],'tvg-name':name,'tvg-logo':c['logo']}
                 if r['test'].get('speed') is not None:
+                    # Legacy keys stay for downstream players; new keys carry true media bitrate.
                     attrs['x-speed-kbytes-per-sec']=f"{r['test']['speed']:.2f}"
                     attrs['x-speed-display']=r['speed_display']
+                bitrate=r['test'].get('media_bitrate')
+                if bitrate is not None:
+                    attrs['x-bitrate-kbytes-per-sec']=f"{bitrate:.2f}"
+                    attrs['x-bitrate-display']=speed_display(bitrate)
+                if r['test'].get('realtime_margin') is not None:
+                    attrs['x-realtime-margin']=f"{r['test']['realtime_margin']}" 
                 size=r['test'].get('resolution')
                 if size: attrs['x-resolution']=f"{size['width']}x{size['height']}"
                 pairs=' '.join(f'{k}="{clean(v)}"' for k,v in attrs.items() if v)

@@ -83,8 +83,14 @@ with tempfile.TemporaryDirectory() as temp:
         ch=next(c for c in st['channels'] if c['name']=='CCTV1综合')
         assert len(ch['lines'])==2 and ch['lines'][0]['from']==['A','B'] and ch['epg']=='x'
         assert ch['logo']==origin+'/icons/one.svg'
-        cfg=dict(probe_mode='legacy',minutes=480,mode='merge',strict=False,auto_probe=False)
+        cfg=dict(probe_mode='legacy',minutes=480,mode='merge',auto_probe=False)
         api('settings',cfg)
+        # Unmeasured routes stay disabled; enable fixture routes explicitly for
+        # hide/restore coverage, then return them to automatic control before probing.
+        all_targets=[dict(name='CCTV1综合',url=origin+'/master'),
+                     dict(name='CCTV1综合',url=origin+'/variant'),
+                     dict(name='成都生活',url=origin+'/fail')]
+        api('routes',dict(targets=all_targets,mode='on'))
         def visibility(kind,name,hide=True,url=''):
             api('visibility',dict(kind=kind,name=name,hide=hide,url=url))
         channel_names=['CCTV1综合','成都生活']
@@ -205,6 +211,7 @@ with tempfile.TemporaryDirectory() as temp:
         api('channel',dict(name='成都生活',target=''))
         assert len(api('state')['channels'])==2
         assert ET.fromstring(request('/guide.xml')).find('programme').get('channel')=='x'
+        api('routes',dict(targets=all_targets,mode='auto'))
         api('job',dict(action='probe',url=origin+'/master'))
         try: api('job',dict(action='refresh'));assert False
         except HTTPError as e: assert e.code==400

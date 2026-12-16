@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import base64
+import re
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
@@ -13,7 +14,8 @@ import threading
 import time
 import uuid
 import tempfile
-from diagnostics import event, exception as diagnostic_exception, task_context, route_id, probe_details, current_task
+from diagnostics import event, exception as diagnostic_exception, task_context, route_id, probe_details, current_task, runtime_timezone
+from datetime import datetime, timedelta
 from dual_probe import context as probe_context, first_pass, store_cooldown, release_leases, active_states
 from time import monotonic as gateway_clock
 from email.utils import parsedate_to_datetime
@@ -26,7 +28,7 @@ from urllib.parse import urlsplit,urljoin
 from grouping import programme_profiles
 from eit import programmes
 from logos import parse_index, image_route, cached_image, cache_is_fresh, prune_cache, cache_versions, MODES
-from catalog import classify_result, parse_playlist, playlist_guides, build, selected, guide, xmlroot, xmltv_logos, normalize, assess, speed_display, qualification_policy, policy_changed, activation_assessment
+from catalog import classify_result, parse_playlist, playlist_guides, build, selected, guide, xmlroot, xmltv_logos, normalize, assess, bitrate_display, qualification_policy, policy_changed, activation_assessment, REALTIME_MARGIN
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',ROOT/'data'))
@@ -34,24 +36,47 @@ LOCK=threading.RLock()
 job={'running':False,'message':'空闲','done':0,'total':0,'active_url':None,'sample':None,'revision':0}
 probe_process=None
 dual_lease_dir=None
-DEFAULT={'minutes':480,'auto_probe':True,'strict':True,'mode':'merge','next':0,
-         'probe_mode':'adaptive','criteria':'both','min_speed':100,'min_height':720,'logo_beauty':'off'}
+DEFAULT={'minutes':480,'auto_probe':True,'mode':'merge','next':0,
+         'probe_schedule_mode':'off','probe_schedule_hours':24,'probe_schedule_days':[0,1,2,3,4,5,6],
+         'probe_schedule_times':['06:00','18:00'],'probe_next':0,'public_base_url':'',
+         'probe_mode':'adaptive','criteria':'both','min_speed':100,'min_height':720,'logo_beauty':'off','relay_publish':False}
 
 # The same gateway can serve several subscriptions. Share its quiet period across jobs.
 gateway_windows={}
 gateway_limits={}
 gateway_lock=threading.Lock()
+# Aggregators count DISTINCT channels per provider inside a window, not requests per
+# second, and each provider keeps its own budget. Measured upstream: 6 channels / 15 s
+# trips the guard for Migu and for CCTV alike, 2.5 s spacing does not.
+PROBE_SPACING=max(1.0,float(os.getenv('IPTV_PROBE_SPACING','2.5') or 2.5))
+PROBE_WINDOW=max(5.0,float(os.getenv('IPTV_PROBE_WINDOW','15') or 15))
+PROBE_GROUP_MAX=max(1,int(os.getenv('IPTV_PROBE_GROUP_MAX','4') or 4))
+# Providers behind one aggregator host are counted separately upstream, so they get
+# separate budgets. Keep entries ordered: the first match wins.
+PROVIDER_RULES=(
+    (re.compile(r'^/relay/ysp-', re.I),'ysp'),
+    (re.compile(r'^/\d{5,}/?$'),'migu'),
+    (re.compile(r'^/proxy/', re.I),'proxy'),
+)
+
+def provider_key(url):
+    """Throttling bucket: provider identity when known, otherwise the host."""
+    entry=urlsplit(url)
+    if entry.scheme not in ('http','https'):return entry.netloc.lower()
+    for pattern,name in PROVIDER_RULES:
+        if pattern.search(entry.path or ''):return entry.netloc.lower()+'|'+name
+    return entry.netloc.lower()
 
 def gateway_delay(url,reserve=False):
     entry=urlsplit(url)
     if entry.scheme not in ('http','https'):return 0
-    host=entry.netloc.lower()
+    host=provider_key(url)
     now=gateway_clock()
     with gateway_lock:
         last,blocked,opened=gateway_windows.get(host,(0,0,set()))
-        if now-last>=6:opened=set()
+        if now-last>=PROBE_WINDOW:opened=set()
         # Pace every entry opening, including retries of the same channel.
-        until=max(blocked,last+2.5 if last else 0,last+6 if len(opened)>=3 and url not in opened else 0)
+        until=max(blocked,last+PROBE_SPACING if last else 0,last+PROBE_WINDOW if len(opened)>=PROBE_GROUP_MAX and url not in opened else 0)
         if until>now:return until-now
         if reserve:
             opened.add(url)
@@ -59,7 +84,7 @@ def gateway_delay(url,reserve=False):
         return 0
 
 def cool_gateway(url,seconds):
-    host=urlsplit(url).netloc.lower()
+    host=provider_key(url)
     with gateway_lock:
         now=gateway_clock()
         hits,at=gateway_limits.get(host,(0,0))
@@ -70,7 +95,7 @@ def cool_gateway(url,seconds):
 
 def extend_gateway(url,seconds):
     # Enrich an already observed 429 with its parsed body without counting a new hit.
-    host=urlsplit(url).netloc.lower()
+    host=provider_key(url)
     with gateway_lock:
         last,blocked,opened=gateway_windows.get(host,(0,0,set()))
         gateway_windows[host]=(last,max(blocked,gateway_clock()+seconds),opened)
@@ -91,6 +116,15 @@ def db():
 def encode(x): return json.dumps(x,ensure_ascii=False)
 def config(c):
     cfg={**DEFAULT,**json.loads(c.execute("select value from settings").fetchone()[0])}
+    # Detection activation, headroom and stall tolerance are fixed behaviour,
+    # not user options; stale saved values cannot weaken them.
+    cfg.pop('strict',None)
+    cfg.pop('max_stall_ratio',None)
+    cfg['strict']=True
+    cfg['realtime_margin']=REALTIME_MARGIN
+    cfg['max_stall_ratio']=0.0
+    cfg['schedule_effective']=schedule_from_settings(cfg)
+    cfg['probe_schedule_effective']=probe_schedule_from_settings(cfg)
     # Explicitly saved UI choice wins; environment is only an initial fallback.
     cfg['probe_workers']=2 if str(cfg.get('probe_workers',os.getenv('IPTV_PROBE_WORKERS','1')))=='2' else 1
     return cfg
@@ -111,14 +145,95 @@ def log(c,text,kind='history',**fields):
     c.execute("delete from logs where kind=? and id < (select id from logs where kind=? order by id desc limit 1 offset 249)",(kind,kind))
     event('record.'+kind,text,level,**fields)
 
-def hours_value(value):
+def hours_value(value,label='更新间隔'):
     hours=float(value)
     if not math.isfinite(hours) or not (hours==0 or 1/60<=hours<=720):
-        raise ValueError('更新间隔应为 0（关闭），或 1 分钟至 720 小时')
+        raise ValueError(f'{label}应为 0（关闭），或 1 分钟至 720 小时')
     return hours
 
+TIME_PATTERN=re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
+
+def normalize_schedule_rule(rule,label='更新计划',interval_label='更新间隔'):
+    """Validate and canonicalise interval / weekly-time / off schedules."""
+    if not isinstance(rule,dict):raise ValueError(f'{label}无效')
+    mode=rule.get('mode')
+    if mode=='off':return {'mode':'off'}
+    if mode=='interval':
+        hours=hours_value(rule.get('hours',0),interval_label)
+        return {'mode':'off'} if hours<=0 else {'mode':'interval','hours':hours}
+    if mode=='times':
+        days,times=rule.get('days'),rule.get('times')
+        if not isinstance(days,list) or not isinstance(times,list):raise ValueError(f'{label}无效')
+        if not days or len(days)>7 or not all(type(d) is int and 0<=d<=6 for d in days):
+            raise ValueError('请选择有效的执行星期')
+        if not times or len(times)>48:raise ValueError('请至少设置一个执行时间')
+        clean=[]
+        for value in times:
+            if not isinstance(value,str) or not TIME_PATTERN.match(value):
+                raise ValueError('执行时间格式应为 HH:MM')
+            if value not in clean:clean.append(value)
+        return {'mode':'times','days':sorted(set(days)),'times':sorted(clean)}
+    raise ValueError(f'{label}无效')
+
+def schedule_from_settings(cfg):
+    # Update plan is subscription refresh only: a single interval, 0 means off.
+    try:
+        minutes=float(cfg.get('minutes') or 0)
+        if minutes<=0:return {'mode':'off'}
+        return normalize_schedule_rule({'mode':'interval','hours':minutes/60})
+    except (TypeError,ValueError):
+        return {'mode':'off'}
+
+def probe_schedule_from_settings(cfg):
+    mode=cfg.get('probe_schedule_mode')
+    if mode=='times':
+        try:return normalize_schedule_rule({'mode':'times','days':cfg.get('probe_schedule_days') or [],
+                                            'times':cfg.get('probe_schedule_times') or []},'定时检测计划','检测间隔')
+        except ValueError:pass
+    elif mode=='interval':
+        try:return normalize_schedule_rule({'mode':'interval','hours':cfg.get('probe_schedule_hours') or 0},'定时检测计划','检测间隔')
+        except (TypeError,ValueError):pass
+    return {'mode':'off'}
+
+def source_rule(source,cfg):
+    try:raw=source['schedule']
+    except (KeyError,IndexError):raw=None
+    if raw:
+        try:return normalize_schedule_rule(json.loads(raw))
+        except (ValueError,TypeError):pass
+    try:interval=source['interval_hours']
+    except (KeyError,IndexError):interval=None
+    if interval is None:return schedule_from_settings(cfg)
+    if float(interval)<=0:return {'mode':'off'}
+    return {'mode':'interval','hours':float(interval)}
+
+def next_run(rule,enabled=True,base=None):
+    if not enabled:return 0
+    rule=rule or {'mode':'off'}
+    now=time.time() if base is None else float(base)
+    if rule.get('mode')=='interval':
+        hours=float(rule.get('hours') or 0)
+        return int(now)+round(hours*3600) if hours else 0
+    if rule.get('mode')=='times':
+        try:days=set(int(d) for d in (rule.get('days') or []))
+        except (TypeError,ValueError):days=set()
+        times=sorted(rule.get('times') or [])
+        if not days or not times or not all(isinstance(t,str) and TIME_PATTERN.match(t) for t in times):return 0
+        tz=runtime_timezone()
+        current=datetime.fromtimestamp(now,tz)
+        for offset in range(8):
+            day=(current+timedelta(days=offset)).date()
+            if day.weekday() not in days:continue
+            for hhmm in times:
+                hour,minute=map(int,hhmm.split(':'))
+                candidate=datetime(day.year,day.month,day.day,hour,minute,tzinfo=tz)
+                stamp=candidate.timestamp()
+                if stamp>now:return int(stamp)
+        return 0
+    return 0
+
 def deadline(hours,enabled=True):
-    return int(time.time())+round(hours*3600) if enabled and hours else 0
+    return next_run({'mode':'interval','hours':hours},enabled)
 
 def init():
     DATA.mkdir(parents=True,exist_ok=True)
@@ -164,6 +279,8 @@ def init():
                 cfg=config(c)
                 if cfg['minutes']:
                     c.execute('update sources set next_update=? where enabled',(cfg['next'] or int(time.time()),))
+        if 'schedule' not in {r['name'] for r in c.execute('pragma table_info(sources)')}:
+            c.execute('alter table sources add column schedule text')
         if 'profiles' not in {r['name'] for r in c.execute('pragma table_info(sources)')}:
             c.execute('alter table sources add column profiles text')
         for src in list(c.execute("select id,xml from sources where kind='epg' and xml is not null and profiles is null")):
@@ -242,16 +359,39 @@ class Redirect(HTTPRedirectHandler):
         weburl(newurl)
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
+def read_limited(stream,limit):
+    chunks=[]
+    total=0
+    while total<=limit:
+        chunk=stream.read(min(65536,limit+1-total))
+        if not chunk:break
+        chunks.append(chunk)
+        total+=len(chunk)
+    if total>limit:raise ValueError('内容超过大小限制')
+    return b''.join(chunks)
+
 def fetch(url,limit,timeout=20):
     req=Request(weburl(url),headers={'User-Agent':'IPTV-Hub/1.0','Accept-Encoding':'gzip'})
     with build_opener(Redirect()).open(req,timeout=timeout) as response:
-        raw=response.read(limit+1)
+        raw=read_limited(response,limit)
         base=response.geturl()
-    if len(raw)>limit: raise ValueError('订阅超过大小限制')
     if raw.startswith(b'\x1f\x8b'):
-        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream: raw=stream.read(limit+1)
-        if len(raw)>limit: raise ValueError('解压后超过限制')
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream: raw=read_limited(stream,limit)
     return raw,base
+
+def looks_like_ts(url):
+    parsed=urlsplit(url)
+    path=parsed.path.lower()
+    if path.endswith(('.m3u8','.m3u')) or 'm3u8' in parsed.query.lower():return False
+    pattern = '/udp/' in path or '/rtp/' in path or path.endswith('.ts')
+    if not pattern:return False
+    try:
+        raw,_=fetch(url,4096,timeout=3)
+    except Exception:
+        return True
+    head=raw.lstrip(b'\xef\xbb\xbf \r\n')
+    if head.startswith(b'#EXTM3U'):return False
+    return len(head)>=376 and head[0]==0x47 and head[188]==0x47 or pattern
 
 def update_guide(url,attempts,source):
     if url in attempts:
@@ -468,10 +608,10 @@ def refresh(source,attempts):
 def stop_probe(run_id,url=None):
     with LOCK:
         if not job['running'] or job.get('run_id')!=run_id or not job.get('probing'):
-            raise ValueError('本次测速已结束')
+            raise ValueError('本次检测已结束')
         active=active_states
         if active:
-            if url is not None and url not in active:raise ValueError('这条线路的测速已结束')
+            if url is not None and url not in active:raise ValueError('这条线路的检测已结束')
             if url is None:job['stop_queue']=True
             for address,state in active.items():
                 if url is None or address==url:
@@ -485,13 +625,44 @@ def stop_probe(run_id,url=None):
             job['stop_line']='已终止' if url is None else '已跳过'
         if probe_process is not None: probe_process.kill()
 
-def probe(url,method,options):
+STREAM_FALLBACK={'HTTP-TS':'TS','HTTP-FLV':'FLV'}
+
+def stream_format(result):
+    '''Return HTTP-TS/HTTP-FLV when a probe entry actually served a raw media stream.'''
+    if result.get('status') in STREAM_FALLBACK:return result['status']
+    return 'HTTP-TS' if result.get('format')=='ts' else 'HTTP-FLV' if result.get('format')=='flv' else None
+
+def probe(url,method,options,script=None):
+    result=_probe_once(url,method,options,script)
+    # A provider may serve the media stream itself at the playlist address:
+    # re-measure TS/FLV bytes with the transport probe before judging the route.
+    status=None if script else stream_format(result)
+    if not status:return result
+    state=getattr(probe_context,'state',None)
+    channel=state.get('channel','') if state else job.get('active_channel','')
+    event('probe.format_fallback',f'入口返回 {STREAM_FALLBACK[status]} 媒体流，改用传输层探测器','INFO',route_id=route_id(url),channel=channel)
+    fallback=_probe_once(url,method,options,script='transport_probe.mjs')
+    if isinstance(fallback,dict):
+        # Keep the entry format on the verdict: routes whose URL has no .flv/.ts
+        # suffix still need HLS relay publishing when they return a raw stream.
+        fallback['entry_format']='flv' if status=='HTTP-FLV' else 'ts'
+    return fallback
+
+def _probe_once(url,method,options,script=None):
     global probe_process
     state=getattr(probe_context,'state',None)
-    if urlsplit(url).scheme not in ('http','https'):
-        return {'method':method,'quality':'未能验证','status':'未能验证','note':['当前检测器仅支持 HTTP(S) HLS']}
+    scheme=urlsplit(url).scheme
+    if scheme in ('http','https') and looks_like_ts(url):
+        probe_script='transport_probe.mjs'
+    elif scheme in ('http','https'):
+        probe_script='probe.mjs'
+    elif scheme in ('udp','rtp','rtsp','rtmp','rtmps'):
+        probe_script='transport_probe.mjs'
+    else:
+        return {'method':method,'quality':'未能验证','status':'未能验证','note':['不支持的线路协议，当前支持 HTTP(S) HLS 与 UDP/RTP/RTSP/RTMP']}
+    if script:probe_script=script
     try:
-        args=['node',str(ROOT/'probe.mjs'),url,'--progress']
+        args=['node',str(ROOT/probe_script),url,'--progress']
         if method!='legacy':args.append('--'+method)
         lease_dir=state['directory'] if state else dual_lease_dir
         owner=state['owner'] if state else uuid.uuid4().hex
@@ -532,7 +703,7 @@ def probe(url,method,options):
                             last_phase=phase
                         with LOCK:
                             target=state if state else job
-                            target.update(sample=sample_event.get('phase') or speed_display(sample_event.get('speed')),sample_seconds=sample_event.get('seconds',0))
+                            target.update(sample=sample_event.get('phase') or bitrate_display(sample_event),sample_seconds=sample_event.get('seconds',0))
                             if state:
                                 job['active_lines'][url].update(sample=target['sample'],sample_seconds=target['sample_seconds'])
                                 if job.get('active_url')==url:job.update(sample=target['sample'],sample_seconds=target['sample_seconds'])
@@ -562,7 +733,7 @@ def probe(url,method,options):
                     else:probe_process=None
             event('probe.process_error','探测进程未返回完整结果','DEBUG',**details,exit_code=proc.returncode,timed_out=killed_by_timeout.is_set(),elapsed_ms=round((time.monotonic()-probe_started)*1000),stderr_tail=stderr_tail)
             return {'status':'测速失败','quality':'暂时失败','retryable':True,'note':['检测超过允许时长，未能验证；可稍后重试' if killed_by_timeout.is_set() else '检测组件异常退出，未能验证；持续出现时请开启诊断日志'],'process_error':{'exit_code':proc.returncode,'timed_out':killed_by_timeout.is_set(),'stderr_tail':stderr_tail}}
-    except FileNotFoundError: raise RuntimeError('测速需要安装 Node.js 22 或以上')
+    except FileNotFoundError: raise RuntimeError('检测需要安装 Node.js 22 或以上')
 
 def progress(message,done,total):
     with LOCK: job.update(message=message,done=done,total=total)
@@ -627,8 +798,8 @@ def run_task(action,requested):
                     c.execute('delete from source_refresh_queue where source_id=? and version=?',(s['id'],s['version']))
                 if action=='scheduled':
                     with LOCK,db() as c:
-                        hours=s['interval_hours'] if s['interval_hours'] is not None else config(c)['minutes']/60
-                        c.execute('update sources set next_update=? where id=? and next_update=? and version=?',(deadline(hours),s['id'],s['next_update'],s['version']))
+                        rule=source_rule(s,config(c))
+                        c.execute('update sources set next_update=? where id=? and next_update=? and version=?',(next_run(rule),s['id'],s['next_update'],s['version']))
             with db() as c:prune_guides(c)
         with db() as c: cfg=config(c)
         if action=='probe' or (action=='scheduled' and cfg['auto_probe'] and updated_urls):
@@ -657,7 +828,7 @@ def run_task(action,requested):
             recheck_reasons={}
             passed=failed=uncertain=stopped=skipped=0
             outcomes={}
-            with LOCK: job.update(probing=True,total=len(targets),done=0,pipeline=pipeline,probe_policy={k:cfg[k] for k in ('criteria','min_speed','min_height')})
+            with LOCK: job.update(probing=True,total=len(targets),done=0,pipeline=pipeline,probe_policy={k:cfg[k] for k in ('criteria','min_speed','min_height','realtime_margin','max_stall_ratio')})
             limited_once={}
             # Opt-in controlled mode; other detection modes keep their existing scheduler.
             dual=pipeline and cfg['probe_workers']==2
@@ -688,7 +859,7 @@ def run_task(action,requested):
                 channel=' / '.join(info['channels'])
                 with LOCK:
                     if job['stop_queue'] and u not in prefetched: break
-                    job.update(message=f'测速 {i+1}/{len(targets)} · {channel}',done=i,active_url=u,active_channel=channel,sample=None,sample_seconds=0,stop_line=False,rechecking=u in retries)
+                    job.update(message=f'检测 {i+1}/{len(targets)} · {channel}',done=i,active_url=u,active_channel=channel,sample=None,sample_seconds=0,stop_line=False,rechecking=u in retries)
                 method=cfg['probe_mode']
                 if pipeline:method='continuous' if u in retries else 'pipeline'
                 if method=='adaptive':
@@ -737,7 +908,7 @@ def run_task(action,requested):
                         if job['stop_line']=='已跳过': skipped+=1
                         else: stopped+=1
                         outcomes[u]='skipped' if job['stop_line']=='已跳过' else 'stopped'
-                        log(c,'已保留上次测速结果','probe',**fields,result=job['stop_line'])
+                        log(c,'已保留上次检测结果','probe',**fields,result=job['stop_line'])
                     elif result.get('httpStatus')==429:
                         reason='；'.join(result.get('note',[]))
                         if not result.get('deferred'):
@@ -754,13 +925,26 @@ def run_task(action,requested):
                         kept=json.loads(prior[0]) if prior else {'inconclusive':True,'status':'未能验证'}
                         kept['last_attempt']=result
                         c.execute('insert or replace into tests values(?,?)',(u,encode(kept)))
-                        log(c,'上游限流，保留原测速及启停状态','probe',**fields,result='待复测',reason=reason)
+                        log(c,'检测侧触发上游限流，保留原检测及启停状态','probe',**fields,result='待复测',reason=reason)
                     elif result.get('inconclusive'):
                         if result.get('upstreamCooldown') and result.get('retryAfter'):extend_gateway(u,result['retryAfter'])
                         prior=c.execute('select result from tests where url=?',(u,)).fetchone()
-                        kept=json.loads(prior[0]) if prior else {'inconclusive':True,'status':'未能验证'}
-                        kept['last_attempt']={**result,'at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
-                        c.execute('insert or replace into tests values(?,?)',(u,encode(kept)))
+                        previous=json.loads(prior[0]) if prior else {}
+                        if result.get('error_category') in ('rate_limited','upstream_cooldown'):
+                            # Our own probing hit the provider's channel budget: that says
+                            # nothing about the route, so keep the verdict and just cool down.
+                            kept=previous or {'inconclusive':True,'status':'未能验证'}
+                            kept['last_attempt']={**result,'at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())}
+                            c.execute('insert or replace into tests values(?,?)',(u,encode(kept)))
+                            log(c,'检测侧触发上游限流，保留原测速及启停状态','probe',**fields,result='待复测',reason='；'.join(result.get('note',[])),error_category=result.get('error_category'))
+                        else:
+                            # Availability first: no usable stream means the route is retired
+                            # until a later test passes again or the user enables it manually.
+                            result.setdefault('at',time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
+                            kept={**previous,**result}
+                            kept['last_attempt']={**result,'at':result['at']}
+                            c.execute('insert or replace into tests values(?,?)',(u,encode(kept)))
+                            log(c,'本次未能验证，按可用性优先停用线路','probe',**fields,result='未能验证',reason='；'.join(result.get('note',[])),error_category=result.get('error_category'))
                         if u not in retries and (result.get('retryable') or result.get('isolation_required')) and (result.get('retryAfter') or 0)<=30:
                             recheck_reasons[u]='；'.join(result.get('note',[]))[:500]
                             retries[u]=(finished if dual and cached else time.monotonic())+max(12 if result.get('httpStatus')==607 else 8,result.get('retryAfter') or 0)
@@ -769,7 +953,6 @@ def run_task(action,requested):
                             job['total']=len(targets)
                         uncertain+=1
                         outcomes[u]='uncertain'
-                        log(c,'本次未能验证，保留原测速及启停状态','probe',**fields,result='未能验证',reason='；'.join(result.get('note',[])),error_category=result.get('error_category'))
                     else:
                         if u in limited_once:
                             result.setdefault('note',[]).insert(0,'入口限流冷却后复测；此前响应：'+limited_once[u])
@@ -824,9 +1007,13 @@ def run_task(action,requested):
                             result['recheck_control']={'assessment':activation_assessment(previous,cfg),'policy':qualification_policy(cfg)}
                             result.setdefault('note',[]).append('本轮异常复测仅更新检测记录，保留复测前启停状态；下一轮首测再判定')
                         assessment=assess(result,cfg)
-                        result['evidence']['qualification']={'state':'passed' if assessment=='保留' else 'not_verified' if assessment in ('未能验证','暂时失败','待复测','未测') else 'failed','assessment':assessment,'criteria':cfg['criteria'],'min_speed':cfg['min_speed'],'min_height':cfg['min_height']}
+                        policy=qualification_policy(cfg)
+                        result['evidence']['qualification']={'state':'passed' if assessment=='保留' else 'not_verified' if assessment in ('未能验证','暂时失败','待复测','未测') else 'failed','assessment':assessment,**policy}
                         reason=[assessment,*result.get('note',[])]
-                        if assessment=='速率未达标': reason.append(f"要求严格高于 {cfg['min_speed']} KB/s")
+                        if assessment=='速率未达标': reason.append(f"要求码率严格高于 {cfg['min_speed']} KB/s")
+                        if assessment=='实时余量不足': reason.append(f"要求实时余量至少 {policy['realtime_margin']} 倍，实测 {result.get('realtime_margin')} 倍")
+                        if assessment=='媒体异常': reason.append('检出播放异常：'+'、'.join(result.get('media_issues',[])))
+                        if assessment=='卡顿过多': reason.append(f"预计卡顿 {result.get('stall_seconds')} 秒 / 观察 {result.get('seconds')} 秒，不允许卡顿")
                         if assessment in ('分辨率未达标','分辨率未知'): reason.append(f"要求高度至少 {cfg['min_height']} 像素")
                         quality=result.get('quality')
                         if quality=='可播但不稳' and result.get('stalls',0)>0:quality='易卡顿'
@@ -837,7 +1024,10 @@ def run_task(action,requested):
                         if result.get('startup') is not None:metrics.append(f"本轮总起播耗时 {result['startup']} 秒")
                         if result.get('method')=='continuous' and result.get('stalls') is not None:
                             metrics.append(f"播放观察 {result.get('play_seconds',result['seconds'])} 秒 · 预计卡顿 {result['stalls']} 次")
-                        if result.get('speed') is not None: metrics.append(speed_display(result['speed']))
+                        if result.get('speed') is not None: metrics.append('码率 '+bitrate_display(result))
+                        if result.get('realtime_margin') is not None: metrics.append(f"实时余量 {result['realtime_margin']} 倍")
+                        if result.get('media_issues'): metrics.append('媒体异常 '+'+'.join(result['media_issues']))
+                        if result.get('stall_seconds'): metrics.append(f"预计卡顿 {result['stall_seconds']} 秒")
                         size=result.get('resolution') or {}
                         if size.get('height'): metrics.append(f"{size.get('width','?')} × {size['height']}")
                         ok=assessment=='保留'
@@ -848,14 +1038,15 @@ def run_task(action,requested):
                         outcomes[u]='passed' if ok else 'uncertain' if pending else 'failed'
                         log(c,' · '.join(metrics),'probe',**fields,result='通过' if ok else assessment if assessment in ('未能验证','暂时失败','待复测') else '未通过',reason='' if ok else '；'.join(reason))
                         c.execute('insert or replace into tests values(?,?)',(u,encode(result)))
-                        # Every detection entry uses the same first-pass activation policy.
-                        if cfg['strict'] and not is_recheck and assessment in ('保留','速率未达标','分辨率未达标'):
+                        # Every detection entry uses the same first-pass activation policy;
+                        # automatic activation is fixed behaviour, not a setting.
+                        if not is_recheck and (assessment in ('保留','速率未达标','分辨率未达标','实时余量不足','媒体异常','卡顿过多') or result.get('protected_failure')):
                             changed=c.execute('delete from route_modes where url=?',(u,)).rowcount
                             event('route.activation','有效首测恢复自动启停','DEBUG',route_id=route_id(u),channel=channel,assessment=assessment,cleared_manual=changed)
-                        else:event('route.activation','保留当前启停','DEBUG',route_id=route_id(u),channel=channel,assessment=assessment,reason='异常复测' if is_recheck else '自动启停关闭或结论未明确')
+                        else:event('route.activation','保留当前启停','DEBUG',route_id=route_id(u),channel=channel,assessment=assessment,reason='异常复测' if is_recheck else '结论未明确')
                     job.update(done=i+1,active_url=None,sample=None,revision=job['revision']+1)
                 i+=1
-            summary='测速已终止' if job['stop_queue'] else '测速完成'
+            summary='检测已终止' if job['stop_queue'] else '检测完成'
             # Retries replace the earlier outcome for the same stream URL.
             passed,failed,uncertain,stopped,skipped=(sum(v==kind for v in outcomes.values()) for kind in ('passed','failed','uncertain','stopped','skipped'))
             message=f'{summary} · {passed} 条通过 · {failed} 条未通过'
@@ -902,6 +1093,29 @@ def start(action,url=None,urls=None,source_id=None,_handoff=False):
         with db() as c:source_snapshot=tuple((r['id'],r['version']) for r in c.execute("select id,version from sources where enabled and kind='playlist'"))
         threading.Thread(target=run,args=(action,[source_id] if source_id is not None else urls,source_snapshot),daemon=True).start()
 
+def scheduler_tick():
+    # One pass: refresh subscriptions first, then a due timed detection.
+    with LOCK:
+        action=None
+        with db() as c:
+            if not job['running']:drain_refresh_queue()
+            if not job['running']:
+                now=int(time.time())
+                if c.execute('select 1 from sources where enabled and next_update between 1 and ? limit 1',(now,)).fetchone():
+                    action='scheduled'
+                else:
+                    cfg=config(c)
+                    due=cfg.get('probe_next') or 0
+                    if due and due<=now:
+                        rule=cfg['probe_schedule_effective']
+                        if rule['mode']=='off':
+                            save_config(c,{**cfg,'probe_next':0})
+                        else:
+                            save_config(c,{**cfg,'probe_next':next_run(rule)})
+                            action='probe'
+        if action:start(action)
+        return action
+
 def scheduler():
     last_error=None
     last_report=0
@@ -909,10 +1123,7 @@ def scheduler():
     while True:
         time.sleep(5)
         try:
-            with LOCK,db() as c:
-                if not job['running']:drain_refresh_queue()
-                if not job['running'] and c.execute('select 1 from sources where enabled and next_update between 1 and ? limit 1',(int(time.time()),)).fetchone():
-                    start('scheduled')
+            scheduler_tick()
             if time.monotonic()>=next_logo_check and not logo_status()['running']:
                 request_logo_warm(only_missing=True,quiet=True)
                 next_logo_check=time.monotonic()+300
@@ -1150,8 +1361,17 @@ def edit(kind,p,queue_refresh=False):
                 job['log_epoch']=uuid.uuid4().hex
         elif kind=='settings':
             cfg=config(c)
-            hours=hours_value(p['hours'] if 'hours' in p else float(p.get('minutes',cfg['minutes']))/60)
-            if p['mode'] not in ('merge','best'): raise ValueError('设置无效')
+            if 'hours' in p or 'minutes' in p:
+                hours=hours_value(p['hours'] if 'hours' in p else float(p.get('minutes',cfg['minutes']))/60)
+            elif 'schedule' in p:
+                legacy=normalize_schedule_rule(p['schedule'])
+                if legacy['mode']=='times':raise ValueError('更新计划仅支持设置更新间隔')
+                hours=legacy.get('hours',0)
+            else:
+                hours=hours_value(float(cfg['minutes'])/60)
+            rule={'mode':'off'} if hours<=0 else {'mode':'interval','hours':hours}
+            mode=p.get('mode',cfg['mode'])
+            if mode not in ('merge','best'): raise ValueError('设置无效')
             selected=p.get('probe_mode',cfg['probe_mode'])
             method='pipeline' if selected=='pipeline_dual' else selected
             if 'probe_mode' in p:cfg['probe_workers']=2 if selected=='pipeline_dual' else 1
@@ -1160,25 +1380,58 @@ def edit(kind,p,queue_refresh=False):
             speed=float(p.get('min_speed',cfg['min_speed']))
             height=int(p.get('min_height',cfg['min_height']))
             if criteria not in ('speed','resolution','both') or not math.isfinite(speed) or speed<0 or not 1<=height<=16384:
-                raise ValueError('测速条件无效')
-            if qualification_policy(cfg)!=dict(criteria=criteria,min_speed=speed,min_height=height):
-                retain_legacy_results(c,cfg)
+                raise ValueError('检测条件无效')
             beauty=p.get('logo_beauty',cfg.get('logo_beauty','off'))
             if beauty not in MODES:raise ValueError('台标优化模式无效')
             warm_logos=beauty!='off' or beauty!=cfg.get('logo_beauty','off')
-            cfg.update(criteria=criteria,min_speed=speed,min_height=height,logo_beauty=beauty)
-            if hours!=cfg['minutes']/60:
-                c.execute('update sources set next_update=? where enabled and interval_hours is null',(deadline(hours),))
-            cfg.update(probe_mode=method,minutes=hours*60,mode=p['mode'],auto_probe=bool(p['auto_probe']),strict=bool(p['strict']))
-            save_config(c,cfg)
+            old_rule=schedule_from_settings(cfg)
+            minutes=0 if rule['mode']=='off' else rule['hours']*60
+            if 'probe_schedule' in p:
+                probe_rule=normalize_schedule_rule(p['probe_schedule'],'定时检测计划','检测间隔')
+            else:
+                probe_rule=probe_schedule_from_settings(cfg)
+            old_probe_rule=probe_schedule_from_settings(cfg)
+            probe_hours=probe_rule['hours'] if probe_rule['mode']=='interval' else float(cfg.get('probe_schedule_hours') or 24)
+            probe_days=probe_rule.get('days',cfg.get('probe_schedule_days') or [0,1,2,3,4,5,6])
+            probe_times=probe_rule.get('times',cfg.get('probe_schedule_times') or ['06:00','18:00'])
+            base=p.get('public_base_url',cfg.get('public_base_url',''))
+            if base is None:base=''
+            if not isinstance(base,str):raise ValueError('对外访问地址无效')
+            base=base.strip()
+            if base:
+                try:
+                    parsed=urlsplit(base)
+                    port=parsed.port
+                except ValueError:
+                    raise ValueError('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码')
+                if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment or (port is not None and not 0<port<65536):
+                    raise ValueError('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码')
+                base=parsed.scheme+'://'+parsed.netloc
+            updated={**cfg,'criteria':criteria,'min_speed':speed,'min_height':height,'logo_beauty':beauty,
+                     'probe_mode':method,'minutes':minutes,
+                     'probe_schedule_mode':probe_rule['mode'],'probe_schedule_hours':probe_hours,
+                     'probe_schedule_days':probe_days,'probe_schedule_times':probe_times,
+                     'public_base_url':base,'mode':mode,
+                     'auto_probe':bool(p.get('auto_probe',cfg['auto_probe'])),
+                     'relay_publish':bool(p.get('relay_publish',cfg.get('relay_publish',False)))}
+            if probe_rule!=old_probe_rule:
+                updated['probe_next']=next_run(probe_rule) if probe_rule['mode']!='off' else 0
+            if qualification_policy(cfg)!=qualification_policy(updated):
+                retain_legacy_results(c,cfg)
+            new_rule=schedule_from_settings(updated)
+            if new_rule!=old_rule:
+                due=next_run(new_rule)
+                for row in c.execute('select id from sources where enabled=1 and schedule is null and interval_hours is null').fetchall():
+                    c.execute('update sources set next_update=? where id=?',(due,row['id']))
+            save_config(c,updated)
         elif kind=='source-state':
             if type(p.get('enabled')) is not bool: raise ValueError('订阅状态无效')
             c.execute('begin immediate')
-            row=c.execute('select enabled,interval_hours from sources where id=?',(int(p['id']),)).fetchone()
+            row=c.execute('select enabled,interval_hours,schedule from sources where id=?',(int(p['id']),)).fetchone()
             if not row: raise ValueError('订阅不存在')
             if bool(row['enabled'])!=p['enabled']:
-                hours=row['interval_hours'] if row['interval_hours'] is not None else config(c)['minutes']/60
-                c.execute('update sources set enabled=?,next_update=?,version=? where id=?',(int(p['enabled']),deadline(hours,p['enabled']),uuid.uuid4().hex,int(p['id'])))
+                rule=source_rule(row,config(c))
+                c.execute('update sources set enabled=?,next_update=?,version=? where id=?',(int(p['enabled']),next_run(rule,p['enabled']),uuid.uuid4().hex,int(p['id'])))
                 if not p['enabled']:c.execute('delete from source_refresh_queue where source_id=?',(int(p['id']),))
         elif kind=='source':
             name=p['name'].strip()
@@ -1186,16 +1439,33 @@ def edit(kind,p,queue_refresh=False):
             url=weburl(p['url'].strip())
             old=None
             if p.get('id'):
-                old=c.execute('select kind,url,enabled,interval_hours,next_update,version from sources where id=?',(int(p['id']),)).fetchone()
+                old=c.execute('select kind,url,enabled,interval_hours,schedule,next_update,version from sources where id=?',(int(p['id']),)).fetchone()
                 if not old: raise ValueError('订阅不存在')
             vals=(name,p['kind'],url,int(p['priority']),int(bool(p.get('enabled',old['enabled'] if old else True))))
-            interval=p.get('interval_hours',old['interval_hours'] if old else None)
-            if interval is not None:interval=hours_value(interval)
+            if 'schedule' in p:
+                incoming=p['schedule']
+                if incoming is None:interval,schedule_json=None,None
+                else:
+                    mapped=normalize_schedule_rule(incoming)
+                    if mapped['mode']=='times':raise ValueError('订阅更新计划仅支持固定间隔或关闭；定时检测请在设置页配置')
+                    if mapped['mode']=='off':interval,schedule_json=0,None
+                    elif mapped['mode']=='interval':interval,schedule_json=mapped['hours'],None
+                    else:interval,schedule_json=None,encode(mapped)
+            elif 'interval_hours' in p:
+                value=p['interval_hours']
+                if value is None:interval,schedule_json=None,None
+                else:
+                    hours=hours_value(value)
+                    interval,schedule_json=(0,None) if hours<=0 else (hours,None)
+            else:
+                interval=old['interval_hours'] if old else None
+                schedule_json=old['schedule'] if old else None
             enabled=vals[-1]
-            if old and (interval,enabled)==(old['interval_hours'],old['enabled']):
+            if old and (interval,schedule_json,bool(enabled))==(old['interval_hours'],old['schedule'],bool(old['enabled'])):
                 due=old['next_update']
             else:
-                due=deadline(config(c)['minutes']/60 if interval is None else interval,enabled)
+                rule=source_rule({'interval_hours':interval,'schedule':schedule_json},config(c))
+                due=next_run(rule,enabled)
             if old:
                 if old['kind']==p['kind']=='epg' and old['url']!=url:
                     c.execute('insert or ignore into epg_cache(url,xml,profiles,logos,programmes) select ?,xml,profiles,logos,programmes from epg_cache where url=?',(url,old['url']))
@@ -1203,11 +1473,11 @@ def edit(kind,p,queue_refresh=False):
                     c.execute('delete from eit_events where source_id=?',(p['id'],))
                     c.execute('delete from playlist_epg where source_id=?',(p['id'],))
                     c.execute("update sources set items='[]',xml=null,profiles=null,logos=null,last='',updated=0 where id=?",(p['id'],))
-                c.execute('update sources set name=?,kind=?,url=?,priority=?,enabled=?,interval_hours=?,next_update=? where id=?',(*vals,interval,due,p['id']))
+                c.execute('update sources set name=?,kind=?,url=?,priority=?,enabled=?,interval_hours=?,schedule=?,next_update=? where id=?',(*vals,interval,schedule_json,due,p['id']))
                 prune_guides(c)
                 source_id=int(p['id'])
             else:
-                source_id=c.execute('insert into sources(name,kind,url,priority,enabled,interval_hours,next_update) values(?,?,?,?,?,?,?)',(*vals,interval,due)).lastrowid
+                source_id=c.execute('insert into sources(name,kind,url,priority,enabled,interval_hours,schedule,next_update) values(?,?,?,?,?,?,?,?)',(*vals,interval,schedule_json,due)).lastrowid
             version=old['version'] if old and (old['kind'],old['url'],old['enabled'])==(p['kind'],url,enabled) else uuid.uuid4().hex
             c.execute('update sources set version=? where id=?',(version,source_id))
             if queue_refresh:

@@ -12,13 +12,14 @@ import threading
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from urllib.parse import urlsplit,parse_qs
-from service import ROOT,DATA,LOCK,job,init,db,config,catalog,epg,selected,edit,start,scheduler,stop_probe,drain_refresh_queue,queue_source_refresh
+from service import ROOT,DATA,LOCK,job,init,db,config,catalog,epg,selected,edit,start,scheduler,stop_probe,drain_refresh_queue,queue_source_refresh,source_rule
 from catalog import export,xmltv_stamp
 from catalog import xmlroot
 import webplay
 from service import logo_status
 from logos import cached_image, image_route, cache_revision
-from diagnostics import bind, event, exception as diagnostic_exception, runtime_timezone
+from diagnostics import bind, event, exception as diagnostic_exception, route_id, runtime_timezone
+import relay
 
 HOST=os.getenv('BIND','127.0.0.1')
 PORT=int(os.getenv('PORT','8788'))
@@ -38,6 +39,23 @@ def lan_address(value):
     if isinstance(ip,ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip=ip.ipv4_mapped
     return ip.is_loopback or any(ip in network for network in LAN_RANGES)
+
+def published_relay(name):
+    with db() as c:
+        settings=config(c)
+        if not settings.get('relay_publish'):return None
+        for ch in selected(catalog(c),settings):
+            for line in ch['lines']:
+                if route_id(line['url'])==name and relay.needs_relay(line['url'],line.get('test')):
+                    return line['url'],ch['name'],line.get('options',[])
+    return None
+
+def public_base(handler,settings=None):
+    if settings is None:
+        with db() as c:settings=config(c)
+    configured=(settings.get('public_base_url') or '').strip()
+    if configured:return configured.rstrip('/')
+    return (os.getenv('PUBLIC_BASE_URL') or 'http://'+handler.headers.get('Host','localhost')).rstrip('/')
 
 class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
@@ -141,12 +159,16 @@ class Handler(BaseHTTPRequestHandler):
                 kind=path.split('.')[-1]
                 with db() as c:
                     c.execute('begin')
-                    channels=list(selected(catalog(c),config(c)))
-                    base=os.getenv('PUBLIC_BASE_URL') or 'http://'+self.headers['Host']
+                    settings=config(c)
+                    channels=list(selected(catalog(c),settings))
+                    base=public_base(self,settings)
                     for ch in channels:
                         if ch['logo'].startswith('/logos/'):
                             ch['logo']=base.rstrip('/')+ch['logo']
                             ch['logo_candidates']=[ch['logo']]
+                        for line in ch['lines']:
+                            if settings.get('relay_publish') and relay.needs_relay(line['url'],line.get('test')):
+                                line['url']=base.rstrip('/')+'/relay/'+route_id(line['url'])+'.m3u8'
                     content=epg(c,channels) if kind=='xml' else export(kind,channels,base.rstrip('/')+'/guide.xml')
                 view=parse_qs(url.query).get('view',[''])[0] if kind=='m3u' else ''
                 ctype=FORMATS[kind]
@@ -155,6 +177,41 @@ class Handler(BaseHTTPRequestHandler):
                     if view=='text' or 'text/html' in accept or ctype not in accept:
                         ctype='text/plain'
                 self.send(200,content,ctype,'channels.m3u' if view=='download' else None); return
+            relay_playlist=re.fullmatch(r'/relay/([0-9a-f]{12})\.m3u8',path)
+            if relay_playlist:
+                name=relay_playlist.group(1)
+                found=published_relay(name)
+                if not found:
+                    self.send(404,'没有此中继或中继发布未开启','text/plain');return
+                try:
+                    relay.ensure(name,found[0],found[1],found[2])
+                    data=relay.playlist(name,public_base(self)).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type','application/vnd.apple.mpegurl')
+                    self.send_header('Content-Length',str(len(data)))
+                    self.send_header('Cache-Control','no-store')
+                    self.send_header('Access-Control-Allow-Origin','*')
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError,ConnectionResetError):pass
+                except Exception as exc:
+                    self.send(502,json.dumps({'error':str(exc)}),'application/json')
+                return
+            relay_segment=re.fullmatch(r'/relay/([0-9a-f]{12})/(seg-\d+\.ts)',path)
+            if relay_segment:
+                name,filename=relay_segment.groups()
+                found=published_relay(name)
+                if not found:
+                    self.send(404,'没有此中继或中继发布未开启','text/plain');return
+                try:
+                    target,item=relay.segment_path(name,filename)
+                    webplay.serve_local(self,relay.session_stub(item),target,False)
+                except FileNotFoundError:
+                    self.send(404,'分片已更新，请重新请求清单','text/plain')
+                except (BrokenPipeError,ConnectionResetError):pass
+                except Exception as exc:
+                    self.send(502,json.dumps({'error':str(exc)}),'application/json')
+                return
             if not self.auth(): return
             if path=='/api/play-media':
                 try: webplay.serve(self,parse_qs(url.query))
@@ -179,8 +236,18 @@ class Handler(BaseHTTPRequestHandler):
                     channels=catalog(c,hidden_groups,hidden_channels,hidden_items)
                     settings=config(c)
                     settings['next']=c.execute('select min(next_update) from sources where enabled and next_update>0').fetchone()[0] or 0
+                    settings['public_base_effective']=public_base(self,settings)
                     active=list(selected(channels,settings))
-                    sources=[dict(r) for r in c.execute("select id,name,kind,url,priority,enabled,last,updated,interval_hours,next_update from sources order by priority,id")]
+                    sources=[dict(r) for r in c.execute("select id,name,kind,url,priority,enabled,last,updated,interval_hours,schedule,next_update from sources order by priority,id")]
+                    for source in sources:
+                        raw=source.pop('schedule',None)
+                        custom=None
+                        if raw:
+                            try:custom=json.loads(raw)
+                            except (ValueError,TypeError):custom=None
+                        source['schedule_custom']=custom
+                        source['schedule_inherit']=custom is None and source['interval_hours'] is None
+                        source['schedule_effective']=source_rule({'interval_hours':source['interval_hours'],'schedule':raw},settings)
                     linked={}
                     for row in c.execute('select source_id,url from playlist_epg order by rowid'):
                         linked.setdefault(row['source_id'],[]).append(row['url'])

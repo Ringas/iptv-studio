@@ -9,7 +9,7 @@ import service
 from verify_probe_schedule import exercise,GOOD
 ROOT=Path(__file__).parent
 ff=os.environ['FFMPEG_BIN']
-def clip(size):return subprocess.check_output([ff,'-v','error','-f','lavfi','-i',f'color=c=blue:s={size}:r=12','-t','1','-c:v','libx264','-g','12','-f','mpegts','pipe:1'])
+def clip(size):return subprocess.check_output([ff,'-v','error','-f','lavfi','-i',f'testsrc2=size={size}:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-g','12','-c:a','aac','-f','mpegts','pipe:1'])
 padding=(bytes([0x47,0x1f,0xff,0x10])+b'\xff'*184)*1024
 high,low=clip('1280x720')+padding,clip('320x180')+padding;opened={};counts=Counter();lock=threading.Lock()
 class Fixture(BaseHTTPRequestHandler):

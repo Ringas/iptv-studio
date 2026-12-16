@@ -21,7 +21,8 @@ with tempfile.TemporaryDirectory() as d,patch.object(service,'DATA',Path(d)),pat
   with service.db() as c:
    item=dict(name='CCTV1',url='https://fixture.invalid/live',attrs={'tvg-logo':source},options=[])
    c.execute("insert into sources(name,kind,enabled,priority,items) values('fixture','playlist',1,1,?)",(service.encode([item]),))
-   cfg=service.config(c);cfg.update(logo_beauty='dark',minutes=0,strict=False);service.save_config(c,cfg)
+   c.execute("insert into route_modes values(?,?,?)",('CCTV1综合','https://fixture.invalid/live','on'))
+   cfg=service.config(c);cfg.update(logo_beauty='dark',minutes=0);service.save_config(c,cfg)
   state=json.loads(get('/api/state'));route=state['channels'][0]['logo'];first=get(route)
   before=json.loads(get('/api/state'));old=before['channels'][0]['logo'];revision=before['logo_cache_revision'];assert '?v=' in old
   assert get(old)==first and Fixture.hits==1

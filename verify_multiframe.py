@@ -8,7 +8,7 @@ def decode(data,continuous=True,env=None):
     code="import {decodeFrames} from './playback.mjs';let b=[];for await(const c of process.stdin)b.push(c);try{console.log(JSON.stringify(await decodeFrames(Buffer.concat(b),"+str(continuous).lower()+")))}catch(e){console.log(JSON.stringify({error:e.message,evidence:e.decodeEvidence}))}"
     result=subprocess.run([NODE,'--input-type=module','-e',code],input=data,capture_output=True,cwd=ROOT,env=env,timeout=10,check=True)
     return json.loads(result.stdout)
-clip=subprocess.check_output([FFMPEG,'-v','error','-f','lavfi','-i','color=c=blue:s=320x180:r=12','-t','1','-c:v','libx264','-f','mpegts','pipe:1'])
+clip=subprocess.check_output([FFMPEG,'-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-c:a','aac','-f','mpegts','pipe:1'])
 result=decode(clip)
 assert result['frames']>=3 and result['pts_advanced'] and result['resolution']['height']==180,result
 quick=decode(clip,False)

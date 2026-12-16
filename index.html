@@ -23,51 +23,104 @@
 </div><div id="catalog"></div></section>
 <section id="sources" hidden><div class="page-heading"><div><h1>源管理</h1><span>管理直播、节目单、台标订阅与更新计划。</span></div><div class="actions"><button id="sync" title="立即更新所有已启用的直播、节目单和台标订阅。">更新订阅</button><button id="newSource" class="primary">添加订阅</button></div></div><div id="sourceSummary" aria-label="订阅概览"></div><div id="feeds"></div></section>
 <section id="settings" hidden>
-  <div class="page-heading"><div><h1>设置与订阅</h1><span>管理订阅更新、线路发布与播放器订阅。</span></div>
+  <div class="page-heading"><div><h1>设置与订阅</h1><span>管理订阅更新、检测计划、线路发布与播放器订阅。</span></div>
     <button type="button" id="openLogs" title="查看更新与检测记录，展开失败原因。" aria-haspopup="dialog" aria-controls="logDialog">任务记录</button>
   </div>
   <div class="settings-layout">
-    <form id="schedule">
+    <form id="schedule" class="settings-main">
       <section class="pref-panel" aria-labelledby="updateTitle">
         <h2 id="updateTitle">更新计划</h2>
         <div class="pref-row">
-          <label for="defaultHours">默认更新间隔<small>跟随默认设置的订阅按此间隔更新；填 0 关闭。</small></label>
+          <label for="defaultHours">更新间隔<small>仅更新订阅内容，不检测线路；每隔多少小时更新一次，填 0 关闭定时更新。单个订阅可在源管理中另设计划或关闭。</small></label>
           <div class="number-unit"><input id="defaultHours" name="hours" type="number" min="0" max="720" step="any" required><span>小时</span></div>
         </div>
-        <div class="pref-row"><span><span id="autoProbeLabel">更新后检测</span><small id="autoProbeHint">定时更新成功后，自动检测该订阅的线路。</small></span><input aria-labelledby="autoProbeLabel" aria-describedby="autoProbeHint" id="autoProbe" class="pref-switch" type="checkbox" role="switch" name="auto_probe"></div>
-        <div class="plan-status"><span id="next"></span></div>
+        <div class="pref-row"><span><span id="autoProbeLabel">更新后检测</span><small id="autoProbeHint">定时更新成功后，自动检测本次更新的线路；与定时检测相互独立。</small></span><input aria-labelledby="autoProbeLabel" aria-describedby="autoProbeHint" id="autoProbe" class="pref-switch" type="checkbox" role="switch" name="auto_probe"></div>
+        <div class="plan-status"><span id="next"></span><span id="planPreview"></span></div>
+      </section>
+      <section class="pref-panel" aria-labelledby="probePlanTitle">
+        <h2 id="probePlanTitle">检测计划</h2>
+        <div class="pref-row">
+          <label for="probeScheduleMode">定时检测<small id="probeScheduleModeHint">按固定间隔循环检测、按每周时间表检测，或关闭定时检测。</small></label>
+          <select id="probeScheduleMode" aria-describedby="probeScheduleModeHint" name="probe_schedule_mode">
+            <option value="interval">固定间隔</option>
+            <option value="times">按时间表</option>
+            <option value="off">关闭定时检测</option>
+          </select>
+        </div>
+        <div class="pref-row" id="probeIntervalRow">
+          <label for="probeHours">检测间隔<small>每隔多少小时自动检测全部线路；检测会按上游预算节流，耗时取决于线路数量。</small></label>
+          <div class="number-unit"><input id="probeHours" name="probe_hours" type="number" min="0.016666666666666666" max="720" step="any" required><span>小时</span></div>
+        </div>
+        <div class="pref-row schedule-detail" id="probeDaysRow">
+          <span><span id="probeDaysLabel">执行星期</span><small>选择每周执行检测的日期，可多选。</small></span>
+          <div class="schedule-picker">
+            <div class="weekday-picker" id="probeScheduleDays" role="group" aria-labelledby="probeDaysLabel">
+              <label title="周一"><input type="checkbox" name="probe_day" value="0"><span>一</span></label>
+              <label title="周二"><input type="checkbox" name="probe_day" value="1"><span>二</span></label>
+              <label title="周三"><input type="checkbox" name="probe_day" value="2"><span>三</span></label>
+              <label title="周四"><input type="checkbox" name="probe_day" value="3"><span>四</span></label>
+              <label title="周五"><input type="checkbox" name="probe_day" value="4"><span>五</span></label>
+              <label title="周六"><input type="checkbox" name="probe_day" value="5"><span>六</span></label>
+              <label title="周日"><input type="checkbox" name="probe_day" value="6"><span>日</span></label>
+            </div>
+            <div class="weekday-shortcuts"><button type="button" data-probe-weekdays="all">每天</button><button type="button" data-probe-weekdays="work">工作日</button></div>
+          </div>
+        </div>
+        <div class="pref-row schedule-detail" id="probeTimesRow">
+          <span><span id="probeTimesLabel">执行时间</span><small>到点自动检测全部线路，可添加多个时间点。</small></span>
+          <div class="time-editor">
+            <div id="probeScheduleTimes" class="time-list" role="group" aria-labelledby="probeTimesLabel"></div>
+            <button type="button" id="addProbeScheduleTime" class="time-add">添加时间</button>
+          </div>
+        </div>
+        <div class="plan-status"><span id="probeNext"></span><span id="probePlanPreview"></span></div>
+      </section>
+      <section class="pref-panel" aria-labelledby="probeTitle">
+        <h2 id="probeTitle">检测与筛选</h2>
+        <div class="criteria-box">
+          <div class="pref-row"><label for="probeMode">检测方式<small id="probeModeHint">选择后查看此方式的说明。</small></label><select id="probeMode" aria-describedby="probeModeHint" name="probe_mode"><option value="adaptive">快速检测</option><option value="pipeline_dual">均衡检测</option><option value="continuous">深度检测</option></select></div>
+          <div class="pref-row"><label for="probeCriteria">检测通过条件<small id="probeCriteriaHint">码率与画面高度须同时达标；HLS 看播放余量，直播收流看码率。</small></label><select id="probeCriteria" aria-describedby="probeCriteriaHint" name="criteria"><option value="speed">码率达标</option><option value="resolution">分辨率达标</option><option value="both" selected>码率与分辨率均达标</option></select></div>
+          <div class="pref-row" id="speedRule"><label for="minSpeed">码率下限<small id="minSpeedHint">仅用于 UDP/RTP/RTSP/RTMP 线路；HLS 由固定实时余量判定。</small></label><div class="number-unit"><input id="minSpeed" aria-describedby="minSpeedHint" title="必须大于此值，等于不通过。" name="min_speed" type="number" min="0" step="any" required><span>KB/s</span></div></div>
+          <div class="pref-row" id="heightRule"><label for="minHeight">画面高度至少</label><div class="number-unit"><input id="minHeight" title="画面高度须达到此值，等于也通过。" name="min_height" type="number" min="1" max="16384" required><span>像素</span></div></div>
+        </div>
+        <p class="pref-note">检测结果自动决定线路启停。卡顿、花屏、静音、定格、音画不同步等播放异常一律停用，不提供容忍项。</p>
+      </section>
+      <section class="pref-panel" aria-labelledby="displayTitle">
+        <h2 id="displayTitle">频道展示</h2>
+        <div class="pref-row"><label for="logoBeauty">台标优化<small id="logoBeautyHint">关闭保留原图；其余选项统一留白与视觉大小，并使用所选背景。</small></label><select id="logoBeauty" name="logo_beauty" aria-describedby="logoBeautyHint"><option value="off">关闭</option><option value="light">浅色</option><option value="dark">深色</option><option value="transparent">透明</option></select></div>
+      </section>
+      <div class="pref-save"><span id="saveStatus" role="status"></span><button id="saveSettings" class="primary" type="submit">保存设置</button></div>
+    </form>
+    <aside class="settings-side" aria-label="发布与订阅、线路发布、对外访问、访问控制">
+      <section class="pref-panel" aria-labelledby="publishOverviewTitle">
+        <h2 id="publishOverviewTitle">发布与订阅</h2>
+        <div id="stats"></div>
+        <h3 class="pref-subtitle">播放器订阅</h3>
+        <div class="export-list">
+          <a href="/live.m3u" target="_blank" rel="noopener"><b>M3U 清单</b><small>频道与直播地址</small><i aria-hidden="true">↗</i></a>
+          <a href="/live.txt" target="_blank" rel="noopener"><b>TXT 多线路</b><small>按频道合并线路</small><i aria-hidden="true">↗</i></a>
+          <a href="/live.json" target="_blank" rel="noopener"><b>频道 JSON</b><small>结构化频道数据</small><i aria-hidden="true">↗</i></a>
+          <a href="/guide.xml" target="_blank" rel="noopener"><b>XMLTV 节目单</b><small>节目与播出时间</small><i aria-hidden="true">↗</i></a>
+        </div>
       </section>
       <section class="pref-panel" aria-labelledby="publishTitle">
         <h2 id="publishTitle">线路发布</h2>
-        <div class="pref-row"><label for="publishMode">同频道多条线路<small id="publishModeHint"></small></label><select id="publishMode" aria-describedby="publishModeHint" name="mode"><option value="merge">保留多条线路</option><option value="best">仅发布最优线路</option></select></div>
-        <div class="pref-row"><span><span id="strictModeLabel">按检测结果自动启停</span><small id="strictModeHint">开启后，各检测入口的首次明确结果决定启停，替代手动选择。同任务异常复测不改启停。</small></span><input aria-labelledby="strictModeLabel" aria-describedby="strictModeHint" id="strictMode" class="pref-switch" type="checkbox" role="switch" name="strict"></div>
-        <div class="criteria-box">
-          <div class="pref-row"><label for="probeMode">检测方式<small id="probeModeHint">选择后查看此方式的说明。</small></label><select id="probeMode" aria-describedby="probeModeHint" name="probe_mode"><option value="adaptive">快速检测</option><option value="pipeline_dual">均衡检测</option><option value="continuous">深度检测</option></select></div>
-          <div class="pref-row"><label for="probeCriteria">检测通过条件<small id="probeCriteriaHint">速率与画面高度须同时达标。</small></label><select id="probeCriteria" aria-describedby="probeCriteriaHint" name="criteria"><option value="speed">速率达标</option><option value="resolution">分辨率达标</option><option value="both" selected>速率与分辨率均达标</option></select></div>
-          <div class="pref-row" id="speedRule"><label for="minSpeed">速率高于</label><div class="number-unit"><input id="minSpeed" title="必须大于此值，等于不通过。" name="min_speed" type="number" min="0" step="any" required><span>KB/s</span></div></div>
-          <div class="pref-row" id="heightRule"><label for="minHeight">画面高度至少</label><div class="number-unit"><input id="minHeight" title="画面高度须达到此值，等于也通过。" name="min_height" type="number" min="1" max="16384" required><span>像素</span></div></div>
-        </div>
+        <div class="pref-row"><label for="publishMode">同频道多条线路<small id="publishModeHint"></small></label><select id="publishMode" aria-describedby="publishModeHint" name="mode" form="schedule"><option value="merge">保留多条线路</option><option value="best">仅发布最优线路</option></select></div>
+        <div class="pref-row"><span><span id="relayPublishLabel">非 HTTP(S) 转 HLS 发布</span><small id="relayPublishHint">开启后，UDP/RTP、RTSP/RTMP、HTTP-TS 与 HTTP-FLV 线路在订阅中改写为服务端 HTTP(S) HLS 中继地址；需 FFmpeg，且会持续占用服务器 CPU 与带宽。</small></span><input aria-labelledby="relayPublishLabel" aria-describedby="relayPublishHint" id="relayPublish" class="pref-switch" type="checkbox" role="switch" name="relay_publish" form="schedule"></div>
       </section>
-      <section class="pref-panel" aria-labelledby="logoTitle">
-        <h2 id="logoTitle">台标</h2>
-        <div class="pref-row"><label for="logoBeauty">台标优化<small id="logoBeautyHint">关闭保留原图；其余选项统一留白与视觉大小，并使用所选背景。</small></label><select id="logoBeauty" name="logo_beauty" aria-describedby="logoBeautyHint"><option value="off">关闭</option><option value="light">浅色</option><option value="dark">深色</option><option value="transparent">透明</option></select></div>
-      </section>
-      <div class="pref-save"><span id="saveStatus" role="status"></span><button class="primary">保存设置</button></div>
-    </form>
-    <aside class="settings-side" aria-label="发布概览、播放器订阅与访问设置">
-      <section class="pref-panel"><h2>发布概览</h2><div id="stats"></div></section>
-      <section class="pref-panel"><h2>播放器订阅</h2><div class="export-list">
-        <a href="/live.m3u" target="_blank" rel="noopener"><b>M3U 清单</b><small>频道与直播地址</small><i aria-hidden="true">↗</i></a>
-        <a href="/live.txt" target="_blank" rel="noopener"><b>TXT 多线路</b><small>按频道合并线路</small><i aria-hidden="true">↗</i></a>
-        <a href="/live.json" target="_blank" rel="noopener"><b>频道 JSON</b><small>结构化频道数据</small><i aria-hidden="true">↗</i></a>
-        <a href="/guide.xml" target="_blank" rel="noopener"><b>XMLTV 节目单</b><small>节目与播出时间</small><i aria-hidden="true">↗</i></a>
-      </div></section>
-      <form id="accessForm" class="pref-panel" aria-labelledby="accessTitle">
-        <h2 id="accessTitle">管理台访问</h2>
+      <form id="publicBaseForm" class="pref-panel side-form" aria-labelledby="publicTitle">
+        <h2 id="publicTitle">对外访问</h2>
+        <label for="publicBaseUrl">对外访问地址</label>
+        <input id="publicBaseUrl" name="public_base_url" type="url" placeholder="留空自动" spellcheck="false" autocomplete="off" aria-describedby="publicBaseHint">
+        <small id="publicBaseHint">生成订阅、节目单、台标与中继链接时使用的完整地址；留空自动使用当前访问地址，例如 https://iptv.example.com。</small>
+        <div class="side-form-actions"><span id="publicBaseStatus" role="status"></span><button id="savePublicBase" type="submit">保存访问地址</button></div>
+      </form>
+      <form id="accessForm" class="pref-panel side-form" aria-labelledby="accessTitle">
+        <h2 id="accessTitle">访问控制</h2>
         <label for="accessPassword">访问密码</label>
         <input id="accessPassword" type="password" autocomplete="new-password" placeholder="留空表示无密码" aria-describedby="accessHint">
         <small id="accessHint"></small>
-        <button id="savePassword" type="submit" disabled>保存访问密码</button>
+        <div class="side-form-actions"><span id="accessStatus" role="status"></span><button id="savePassword" type="submit" disabled>保存访问密码</button></div>
       </form>
     </aside>
   </div>

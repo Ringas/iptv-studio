@@ -90,7 +90,7 @@ def verify_job_entry(media_base,entry_times):
 def main():
     verify_deferred_607()
     clip=subprocess.check_output([os.getenv('FFMPEG_BIN','ffmpeg'),'-v','error','-f','lavfi','-i',
-        'color=c=blue:s=320x180:r=12','-t','1','-c:v','libx264','-g','12','-f','mpegts','pipe:1'])
+        'testsrc2=size=320x180:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-g','12','-c:a','aac','-f','mpegts','pipe:1'])
     started=time.monotonic()
     entries=Counter()
     entry_times={}

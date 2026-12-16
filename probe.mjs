@@ -88,9 +88,15 @@ async function playlist(url, note, depth=0, playback=false, reloadEntry=false) {
     }
     if(!Buffer.concat(chunks,Math.min(size,80)).toString().trimStart().startsWith('#EXTM3U')){
       const type=res.headers.get('content-type')||'未知';
-      const body=Buffer.concat(chunks).subarray(0,8192).toString();
-      const failure=upstreamFailure(body,res.headers,depth?'manifest':'entry');
+      const head=Buffer.concat(chunks,Math.min(size,4096));
+      const body=head.toString();
+      const failure=upstreamFailure(body,res.headers,depth?'manifest':'entry',res.status);
       if(failure)throw upstreamFailureError(failure);
+      // Gateways sometimes hand back the media stream itself at the playlist address.
+      if(head.length&&head[0]===0x47&&(head.length<189||head[188]===0x47))
+        throw Object.assign(new Error('响应为 MPEG-TS 媒体流'),{status:'HTTP-TS',format:'ts'});
+      if(head.subarray(0,3).toString().toUpperCase()==='FLV')
+        throw Object.assign(new Error('响应为 HTTP-FLV 媒体流'),{status:'HTTP-FLV',format:'flv'});
       problem('非 HLS','清单返回 '+type+(type.includes('json')?'，'+clean(body):''));
     }
     const lines = Buffer.concat(chunks).toString().trim().split(/\r?\n/).map(s=>s.trim());
@@ -102,17 +108,21 @@ async function playlist(url, note, depth=0, playback=false, reloadEntry=false) {
     if(playback)return parsed;
     const {variants,segments}=parsed;
     if (variants.length) {
-      variants.sort((a,b)=>b.rate-a.rate);
-      note.push('主清单选最高标称带宽 '+variants[0].rate+' bps');
+      // Pick the cheapest variant that can still meet the height requirement: a 4K
+      // rendition is not a fair sample of a route whose 1080p rendition is fine.
+      const minHeight=Number(process.env.IPTV_PROBE_MIN_HEIGHT||0)||0;
+      const eligible=variants.filter(v=>!minHeight||!v.resolution||v.resolution.height>=minHeight);
+      const ordered=(eligible.length?eligible:variants).sort((a,b)=>a.rate-b.rate);
+      note.push('主清单按门槛选最低标称带宽 '+ordered[0].rate+' bps');
       
-      for (const [index, variant] of variants.entries()) {
+      for (const [index, variant] of ordered.entries()) {
         try {
           const result=await playlist(variant.url,note,depth+1);
           result.resolution??=variant.resolution;
           if(index) note.push('改测可读取的档位 '+variant.rate+' bps');
           return result;
         } catch(e) {
-          if (index===variants.length-1 || !/HTTP (401|403|404)\b/.test(e.message)) throw e;
+          if (index===ordered.length-1 || !/HTTP (401|403|404)\b/.test(e.message)) throw e;
           note.push(variant.rate+' bps '+e.message);
         }
       }
@@ -130,7 +140,8 @@ async function measure(seg,row) {
   const timer=setTimeout(()=>ctrl.abort(),8000);
   const ticker=process.argv.includes('--progress') && setInterval(()=>{
     const elapsed=performance.now()-start;
-    console.log(JSON.stringify({sample:true,speed:row.bytes/elapsed,seconds:Math.min(8,Math.floor(elapsed/1000))}));
+    const media=row.full*Number(seg.duration||0);
+    console.log(JSON.stringify({sample:true,speed:row.bytes/elapsed,media_bitrate:media>0?Math.round(row.bytes/media/1000):null,seconds:Math.min(8,Math.floor(elapsed/1000))}));
   },1000);
   const h={...headers,...(seg.span?{Range:'bytes='+seg.span.start+'-'+seg.span.end}:{})};
   const sample=[];let sampled=0;
@@ -162,6 +173,12 @@ async function measure(seg,row) {
   if(!row.bytes) problem('分片超时','8 秒内没有收到媒体数据');
   row.seconds=8;
   row.speed=row.bytes/8000;
+  // Manifest sampling downloads the same tail segment repeatedly, so completed
+  // downloads × segment duration is the media time this link can fetch per second.
+  row.media_seconds=Number(seg.duration||0)*row.full;
+  row.download_seconds=8;
+  row.realtime_margin=row.media_seconds>0?Math.round(row.media_seconds/8*100)/100:null;
+  row.media_bitrate=row.media_seconds>0?Math.round(row.bytes/row.media_seconds/1000):null;
   row.resolution=dimensions(Buffer.concat(sample))||seg.resolution||null;
   row.status=row.bytes>800000?'保留':'未过门槛';
 }
@@ -201,6 +218,8 @@ async function testEntry(reloadEntry=false){
   row.status=e.status || (row.requests?'分片失败':'清单失败');
   row.httpStatus=e.httpStatus;
   row.retryAfter=e.retryAfter;
+  if(e.upstreamCategory)row.upstreamCategory=e.upstreamCategory;
+  if(e.format)row.format=e.format;
   row.retryable=[408,425,500,502,503,504,607].includes(e.httpStatus)||e.name==='AbortError'||/timeout|ECONN|UND_ERR|fetch failed/i.test(e.cause?.code||e.message);
   row.note.push(e.name==='AbortError'?'清单超时':(e.cause?.code||clean(e.message)));
  }

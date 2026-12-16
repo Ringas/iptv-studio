@@ -43,7 +43,7 @@ def main():
     assert calls[2][2]-calls[0][2]>=8,calls
     assert tests[a]['opening']=='复测后可播' and tests[a]['direct_history']==[0],tests
     assert tests[a]['recent']==[1] and any('入口超时' in s for s in tests[a]['note']),tests
-    assert service.job['message']=='测速完成 · 2 条通过 · 0 条未通过',service.job
+    assert service.job['message']=='检测完成 · 2 条通过 · 0 条未通过',service.job
 
     calls,tests,_,_=exercise([a],lambda *_:{'quality':'未能验证','retryable':False,'httpStatus':403,'note':['鉴权失败']})
     assert len(calls)==1 and tests[a]['quality']=='未能验证'
@@ -59,7 +59,7 @@ def main():
 
     calls,tests,modes,_=exercise([a],lambda *_:{'httpStatus':429,'retryAfter':300,'note':['长时间冷却']},seed=True)
     assert len(calls)==1 and {k:v for k,v in tests[a].items() if k!='last_attempt'}==GOOD and len(modes)==1
-    assert service.job['message']=='测速完成 · 0 条通过 · 0 条未通过 · 1 条待确认'
+    assert service.job['message']=='检测完成 · 0 条通过 · 0 条未通过 · 1 条待确认'
 
     calls,tests,_,clock=exercise([a],lambda *_:{'httpStatus':429,'retryAfter':6,'note':['持续限流']})
     assert len(calls)==2 and tests[a]['last_attempt']['error_category']=='rate_limited',calls
@@ -67,11 +67,11 @@ def main():
 
     clock=Clock();service.gateway_windows.clear();service.gateway_limits.clear()
     with patch.object(service,'gateway_clock',clock.read):
-        for i in range(3):
+        for i in range(service.PROBE_GROUP_MAX):
             url=f'https://gateway.test/{i}'
             clock.sleep(service.gateway_delay(url));assert service.gateway_delay(url,reserve=True)==0
-        assert service.gateway_delay('https://gateway.test/next')>=6
-        clock.sleep(6);assert service.gateway_delay('https://gateway.test/next',reserve=True)==0
+        assert service.gateway_delay('https://gateway.test/next')>=service.PROBE_WINDOW
+        clock.sleep(service.PROBE_WINDOW);assert service.gateway_delay('https://gateway.test/next',reserve=True)==0
         assert service.gateway_delay('https://gateway.test/next')>=2.5
     print('PASS: adaptive quick-first, transient retry after 8s, ready-host scheduling, auth/format no retry, per-entry pacing, exponential 429 cooldown and preserved measurements/modes.')
 

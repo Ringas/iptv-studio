@@ -10,7 +10,7 @@ import struct
 
 
 REMOVED_DIRS = ('usr/lib/apt', 'usr/lib/dpkg', 'usr/lib/systemd', 'usr/lib/udev', 'usr/local/lib/pkgconfig')
-PYTHON_NONRUNTIME_DIRS = ('pydoc_data', 'turtledemo', '__phello__')
+PYTHON_NONRUNTIME_DIRS = ('pydoc_data', 'turtledemo', '__phello__', 'idlelib', 'ensurepip', 'venv', 'lib2to3', 'test')
 PYTHON_NONRUNTIME_FILES = ('turtle.py', '__hello__.py')
 
 

@@ -6,8 +6,8 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 ROOT=Path(__file__).resolve().parent
 ff=os.getenv('FFMPEG_BIN','ffmpeg')
-clip=subprocess.check_output([ff,'-v','error','-f','lavfi','-i','color=c=blue:s=1280x720:r=12','-t','1','-c:v','libx264','-g','12','-f','mpegts','pipe:1'])
-lowclip=subprocess.check_output([ff,'-v','error','-f','lavfi','-i','color=c=blue:s=320x180:r=12','-t','1','-c:v','libx264','-f','mpegts','pipe:1'])
+clip=subprocess.check_output([ff,'-v','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-g','12','-c:a','aac','-f','mpegts','pipe:1'])
+lowclip=subprocess.check_output([ff,'-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-c:a','aac','-f','mpegts','pipe:1'])
 counts=Counter();starts={};lock=threading.Lock()
 class Fixture(BaseHTTPRequestHandler):
  def log_message(self,*args):pass

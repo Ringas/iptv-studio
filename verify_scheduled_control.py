@@ -40,7 +40,7 @@ def main():
  good=copy.deepcopy(GOOD);low={**copy.deepcopy(GOOD),'speed':50}
  unstable={**copy.deepcopy(GOOD),'quality':'可播但不稳','stalls':1}
  case('off',[good],'auto',True,'保留')
- case('off',[good],'off',False,'保留',strict=False)
+ case('off',[good],'auto',True,'保留',strict=False)
  case('on',[low],'auto',False,'速率未达标')
  case('off',[good],'auto',True,'保留',action='probe')
  case('off',[{'quality':'未能验证','note':['request timeout']},good],'off',False,'保留')

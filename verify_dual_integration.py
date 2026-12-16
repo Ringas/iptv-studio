@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from unittest.mock import patch
 import service
 ff=os.getenv('FFMPEG_BIN','ffmpeg')
-def clip(size):return subprocess.check_output([ff,'-v','error','-f','lavfi','-i',f'testsrc2=size={size}:rate=12','-t','1','-c:v','libx264','-preset','ultrafast','-g','12','-f','mpegts','pipe:1'])
+def clip(size):return subprocess.check_output([ff,'-v','error','-f','lavfi','-i',f'testsrc2=size={size}:rate=12','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','1','-c:v','libx264','-preset','ultrafast','-g','12','-c:a','aac','-f','mpegts','pipe:1'])
 high=clip('1280x720');low=clip('320x180');starts={};guard=threading.Lock()
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*_):pass
@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as d,patch.object(service,'DATA',Path(d)),pat
  assert rechecks[0]['result']['seconds']>=24 and rechecks[0]['result']['resolution']['height']==180
  with service.db() as c:tests={r['url']:json.loads(r['result']) for r in c.execute('select * from tests')}
  assert tests[urls[2]]['qualification_history']==[0] and not tests[urls[2]]['qualification_pending'],tests[urls[2]]
- assert service.job['message']=='测速完成 · 2 条通过 · 1 条未通过',service.job
+ assert service.job['message']=='检测完成 · 2 条通过 · 1 条未通过',service.job
  # Exercise actual process cancellation, not just mocked worker flags.
  service.gateway_windows.clear();service.gateway_limits.clear()
  service.job.update(running=True,run_id='cancel',stop_queue=False,stop_line=False,active_lines={})

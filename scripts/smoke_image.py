@@ -38,7 +38,7 @@ def main(image, context):
         state = json.loads(request('/api/state'))
         assert state['sources'] == []
         settings = state['settings']
-        assert settings['minutes'] == 480 and settings['auto_probe'] and settings['strict']
+        assert settings['minutes'] == 480 and settings['auto_probe'] and settings['probe_schedule_effective'] == {'mode': 'off'}
         assert settings['criteria'] == 'both' and settings['min_speed'] == 100 and settings['min_height'] == 720
         assert request('/live.m3u').startswith(b'#EXTM3U')
         assert b'playerDialog' in request('/')

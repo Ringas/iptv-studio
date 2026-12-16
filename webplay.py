@@ -2,8 +2,13 @@
 import hashlib
 import json
 import math
+import os
+import shutil
+import subprocess
+import tempfile
 from email.utils import parsedate_to_datetime
 from diagnostics import event, route_id
+from pathlib import Path
 import re
 import secrets
 import threading
@@ -12,11 +17,17 @@ from collections import OrderedDict
 from http.cookiejar import CookieJar
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+import service
 
 sessions = {}
 lock = threading.RLock()
+RELAY_SCHEMES = ('udp', 'rtp', 'rtsp', 'rtmp', 'rtmps')
+try:
+    MAX_RELAY_SESSIONS = max(1, int(os.getenv('IPTV_MAX_RELAY_SESSIONS', '4')))
+except ValueError:
+    MAX_RELAY_SESSIONS = 4
 
 class UpstreamFailure(ValueError):
     def __init__(self, details):
@@ -130,11 +141,28 @@ def resource(session, address, manifest=False):
         raise ValueError('网页播放仅支持 HTTP 或 HTTPS 直播地址')
     key = hashlib.sha256((str(manifest)+address).encode()).hexdigest()[:32]
     with lock:
-        session['resources'][key] = (address, manifest)
+        session['resources'][key] = (address, manifest, False)
         session['resources'].move_to_end(key)
         while len(session['resources']) > 4096:
             session['resources'].popitem(last=False)
     return '/api/play-media?session='+session['id']+'&resource='+key
+
+
+def local_resource(session, filename, manifest=False):
+    key = hashlib.sha256((str(manifest)+str(filename)).encode()).hexdigest()[:32]
+    with lock:
+        session['resources'][key] = (str(filename), manifest, True)
+        session['resources'].move_to_end(key)
+        while len(session['resources']) > 4096:
+            session['resources'].popitem(last=False)
+    return '/api/play-media?session='+session['id']+'&resource='+key
+
+def map_resource(session, address, manifest=False):
+    parsed = urlsplit(address)
+    if parsed.scheme == 'file':
+        return local_resource(session, Path(parsed.path), manifest)
+    return resource(session, address, manifest)
+
 
 def rewrite(session, text, base):
     lines = []
@@ -143,9 +171,9 @@ def rewrite(session, text, base):
         if value.startswith('#'):
             # URI attributes include keys, initialization maps and alternate tracks.
             manifest = value.startswith(('#EXT-X-MEDIA:', '#EXT-X-I-FRAME-STREAM-INF:', '#EXT-X-RENDITION-REPORT:'))
-            value = re.sub(r'URI="([^"]+)"', lambda m: 'URI="'+resource(session, urljoin(base, m[1]), manifest)+'"', value)
+            value = re.sub(r'URI="([^"]+)"', lambda m: 'URI="'+map_resource(session, urljoin(base, m[1]), manifest)+'"', value)
         elif value:
-            value = resource(session, urljoin(base, value), bool(lines and lines[-1].startswith('#EXT-X-STREAM-INF:')))
+            value = map_resource(session, urljoin(base, value), bool(lines and lines[-1].startswith('#EXT-X-STREAM-INF:')))
         lines.append(value)
     return '\n'.join(lines)+'\n'
 
@@ -154,10 +182,165 @@ def close_session(key):
         session = sessions.pop(key, None)
         if session:
             session['closed'].set()
-            event('play.finished','本次播放已结束','INFO' if session.get('root') else 'DEBUG',channel=session.get('channel'),line=session.get('line_name'),play_id=route_id(key),route_id=route_id(session['root']) if session.get('root') else None,elapsed_ms=round((time.monotonic()-session['started'])*1000),bytes=session['bytes'],media_requests=session['media_requests'],media_completed=session['media_completed'],failures=session['failures'])
+    if not session:
+        return
+    relay = session.get('relay_process')
+    if relay is not None and relay.poll() is None:
+        relay.terminate()
+        try:
+            relay.wait(2)
+        except subprocess.TimeoutExpired:
+            relay.kill()
+            relay.wait()
+    directory = session.get('relay_dir')
+    if directory:
+        shutil.rmtree(directory, ignore_errors=True)
+    event('play.finished','本次播放已结束','INFO' if session.get('root') else 'DEBUG',channel=session.get('channel'),line=session.get('line_name'),play_id=route_id(key),route_id=route_id(session['root']) if session.get('root') else None,elapsed_ms=round((time.monotonic()-session['started'])*1000),bytes=session['bytes'],media_requests=session['media_requests'],media_completed=session['media_completed'],failures=session['failures'])
+
+
+def ffmpeg_http_headers(headers):
+    headers = headers or {}
+    args = []
+    for key, flag in (('User-Agent', '-user_agent'), ('Referer', '-referer')):
+        value = headers.get(key)
+        if value and not re.search(r'[\r\n]', value):
+            args.extend((flag, value))
+    origin = headers.get('Origin')
+    if origin and not re.search(r'[\r\n]', origin):
+        args.extend(('-headers', 'Origin: ' + origin + '\r\n'))
+    return args
+
+
+def relay_args(url, directory, headers=None):
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    address = url
+    local = os.getenv('IPTV_TRANSPORT_LOCAL_ADDR', '')
+    if local and scheme in ('udp', 'rtp'):
+        address += ('&' if '?' in address else '?') + 'localaddr=' + quote(local)
+    args = [
+        os.getenv('FFMPEG_BIN', 'ffmpeg'),
+        '-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-rw_timeout', '8000000', '-analyzeduration', '2000000', '-probesize', '2000000'
+    ]
+    if scheme == 'rtsp':
+        args.extend(('-rtsp_transport', 'tcp'))
+    if scheme in ('rtmp', 'rtmps'):
+        args.extend(('-rtmp_live', 'live'))
+    if scheme in ('http', 'https'):
+        args.extend(ffmpeg_http_headers(headers))
+    playlist = directory / 'live.m3u8'
+    args.extend((
+        '-i', address,
+        '-map', '0:v:0', '-map', '0:a?',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+        '-b:v', '1200k', '-maxrate', '1200k', '-bufsize', '2400k', '-g', '50',
+        '-c:a', 'aac', '-b:a', '96k',
+        '-f', 'hls', '-hls_time', '2', '-hls_list_size', '5',
+        '-hls_flags', 'delete_segments+independent_segments',
+        '-hls_segment_filename', str(directory / 'seg-%05d.ts'),
+        str(playlist)
+    ))
+    return args, playlist
+
+
+def start_relay(session, url, key):
+    with lock:
+        active = sum(1 for item in sessions.values() if item.get('relay_process'))
+        if active >= MAX_RELAY_SESSIONS:
+            raise ValueError('正在转发的直播过多，请关闭其他试播窗口后重试')
+    root = Path(service.DATA) / 'play-relay'
+    root.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix=key[:8]+'-', dir=root))
+    args, playlist = relay_args(url, directory, session.get('media'))
+    process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    session['relay_process'] = process
+    session['relay_dir'] = directory
+    session['relay_url'] = url
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            tail = process.stderr.read(4000).decode('utf-8', errors='replace') if process.stderr else ''
+            raise ValueError('直播转发提前结束' + ('：'+tail.strip()[-300:] if tail.strip() else ''))
+        if playlist.exists():
+            text = playlist.read_text(encoding='utf-8', errors='replace')
+            if '#EXTINF' in text and re.search(r'[^#\s]+\.ts', text):
+                break
+        time.sleep(0.1)
+    else:
+        raise ValueError('等待直播数据超时，请检查上游是否可访问')
+    event('play.relay_started','非 HLS 线路已转为网页 HLS',channel=session.get('channel'),line=session.get('line_name'),play_id=route_id(key),route_id=route_id(url),url_scheme=urlsplit(url).scheme)
+    address = local_resource(session, playlist, True)
+    session['initial'] = (playlist.read_text(encoding='utf-8', errors='replace'), playlist.as_uri())
+    session['initial_root'] = str(playlist)
+    return address, 'hls'
+
+
+def serve_local(handler, session, filename, manifest):
+    path = Path(filename)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        handler.send(404, '播放分片已更新，请重试', 'text/plain')
+        return
+    if not manifest:
+        with lock:
+            session['media_requests'] += 1
+    ctype = 'application/vnd.apple.mpegurl' if manifest or path.suffix == '.m3u8' else 'video/mp2t'
+    span = handler.headers.get('Range')
+    start, end = 0, max(0, size - 1)
+    status = 200
+    if span:
+        match = re.fullmatch(r'bytes=(\d*)-(\d*)', span)
+        if not match:
+            handler.send(416, '无效字节范围', 'text/plain')
+            return
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            if last:
+                end = min(int(last), end)
+        elif last:
+            start = max(0, size - int(last))
+        if start >= size or end < start:
+            handler.send(416, '无效字节范围', 'text/plain')
+            return
+        status = 206
+    if manifest:
+        body = rewrite(session, path.read_text(encoding='utf-8', errors='replace'), path.as_uri()).encode()
+        length = len(body)
+    else:
+        with open(path, 'rb') as stream:
+            stream.seek(start)
+            body = stream.read(end - start + 1)
+        length = len(body)
+    handler.send_response(status)
+    handler.send_header('Content-Type', ctype)
+    handler.send_header('Content-Length', str(length))
+    handler.send_header('Accept-Ranges', 'bytes')
+    handler.send_header('Cache-Control', 'no-store')
+    handler.send_header('X-Content-Type-Options', 'nosniff')
+    handler.send_header('Access-Control-Allow-Origin', '*')
+    if status == 206:
+        handler.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+    handler.end_headers()
+    handler.close_connection = True
+    try:
+        handler.wfile.write(body)
+        if not manifest and status == 200:
+            with lock:
+                session['media_completed'] += 1
+    except (BrokenPipeError, ConnectionResetError):
+        event('play.client_closed','播放器已断开本次媒体请求','DEBUG',channel=session.get('channel'),line=session.get('line_name'),play_id=route_id(session['id']))
+
+
+def looks_like_ts(prefix):
+    return len(prefix) >= 188 and prefix[0] == 0x47 and (len(prefix) < 376 or prefix[188] == 0x47)
+
 
 def new_session(line):
-    waiting = pending_cooldown(line['url'])
+    url = line['url']
+    waiting = pending_cooldown(url)
     if waiting: raise UpstreamFailure(waiting)
     with lock:
         for key, session in list(sessions.items()):
@@ -170,33 +353,47 @@ def new_session(line):
         session = dict(id=key, resources=OrderedDict(), manifest=manifest, media=media,
                        opener=build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar())),
                        closed=threading.Event(), touched=time.monotonic(),started=time.monotonic(),channel=line.get('channel',''),line_name=line.get('line_name',''),
-                       bytes=0,media_requests=0,media_completed=0,failures=0,last_error_log=0)
+                       bytes=0,media_requests=0,media_completed=0,failures=0,last_error_log=0,
+                       relay_process=None,relay_dir=None,initial_root=url)
         sessions[key] = session
     try:
-        address = resource(session, line['url'], True)
-        with session['opener'].open(Request(line['url'], headers=manifest), timeout=12) as upstream:
-            prefix = upstream.read(1024)
-            mime = upstream.headers.get_content_type()
-            if prefix.lstrip(b'\xef\xbb\xbf \r\n').startswith(b'#EXTM3U'):
-                body = prefix+upstream.read(2*1024*1024)
-                if len(body) > 2*1024*1024: raise ValueError('直播清单过大')
-                session['initial'] = (body.decode('utf-8-sig'), upstream.url)
-                kind = 'hls'
-            elif mime in ('video/mp4', 'video/webm') or prefix[4:8] == b'ftyp':
-                kind = 'native'
-            else:
-                failure = response_failure(prefix+upstream.read(max(0,8192-len(prefix))),upstream.headers,'entry')
-                if failure: raise UpstreamFailure(failure)
-                raise ValueError('该线路返回的格式暂不支持网页播放，支持 HLS、MP4 和 WebM')
-        session['root'] = line['url']
-        if kind == 'native': address = resource(session, line['url'])
-        event('play.started','开始网页播放',channel=session['channel'],line=session.get('line_name'),play_id=route_id(key),route_id=route_id(line['url']),format=kind)
+        scheme = urlsplit(url).scheme.lower()
+        if scheme in RELAY_SCHEMES:
+            address, kind = start_relay(session, url, key)
+        else:
+            address = resource(session, url, True)
+            relay = False
+            with session['opener'].open(Request(url, headers=manifest), timeout=12) as upstream:
+                prefix = upstream.read(1024)
+                mime = upstream.headers.get_content_type()
+                if prefix.lstrip(b'\xef\xbb\xbf \r\n').startswith(b'#EXTM3U'):
+                    body = prefix+upstream.read(2*1024*1024)
+                    if len(body) > 2*1024*1024: raise ValueError('直播清单过大')
+                    session['initial'] = (body.decode('utf-8-sig'), upstream.url)
+                    kind = 'hls'
+                elif looks_like_ts(prefix) or mime == 'video/mp2t':
+                    relay = True
+                    kind = 'hls'
+                elif prefix.lstrip(b'\xef\xbb\xbf \r\n')[:3] == b'FLV' or mime in ('video/x-flv', 'video/flv'):
+                    relay = True
+                    kind = 'hls'
+                elif mime in ('video/mp4', 'video/webm') or prefix[4:8] == b'ftyp':
+                    kind = 'native'
+                else:
+                    failure = response_failure(prefix+upstream.read(max(0,8192-len(prefix))),upstream.headers,'entry')
+                    if failure: raise UpstreamFailure(failure)
+                    raise ValueError('该线路返回的格式暂不支持网页播放，支持 HLS、MPEG-TS、FLV、MP4 和 WebM')
+            if relay:
+                address, kind = start_relay(session, url, key)
+        session['root'] = url
+        if kind == 'native': address = resource(session, url)
+        event('play.started','开始网页播放',channel=session['channel'],line=session.get('line_name'),play_id=route_id(key),route_id=route_id(url),format=kind)
         return dict(session=key, url=address, kind=kind)
     except Exception as error:
         info = failure_details(error,'entry')
-        remember_cooldown(line['url'],info)
+        remember_cooldown(url,info)
         info = failure_details(error, 'entry')
-        event('play.failed','暂时无法播放这条线路','WARNING',channel=session['channel'],line=session.get('line_name'),route_id=route_id(line['url']),reason=upstream_error(error),error_type=type(error).__name__,http_status=info.get('httpStatus'),retry_after=info.get('retryAfter'),tip='可稍后重试，或切换其他线路；此错误不自动改变线路启停')
+        event('play.failed','暂时无法播放这条线路','WARNING',channel=session['channel'],line=session.get('line_name'),route_id=route_id(url),reason=upstream_error(error),error_type=type(error).__name__,http_status=info.get('httpStatus'),retry_after=info.get('retryAfter'),tip='可稍后重试，或切换其他线路；此错误不自动改变线路启停')
         close_session(key)
         raise UpstreamFailure(info) from None
 
@@ -212,14 +409,17 @@ def serve(handler, query):
         session['touched'] = time.monotonic()
         item = session['resources'].get(rid)
         if item: session['resources'].move_to_end(rid)
-        initial = session.pop('initial', None) if item and item[0] == session['root'] else None
+        initial = session.pop('initial', None) if item and item[0] == session.get('initial_root', session['root']) else None
     if not item:
         handler.send(404, '没有此播放资源', 'text/plain')
         return
     if initial:
         handler.send(200, rewrite(session, *initial), 'application/vnd.apple.mpegurl')
         return
-    address, manifest = item
+    address, manifest, local = item if len(item) == 3 else (*item, False)
+    if local:
+        serve_local(handler, session, address, manifest)
+        return
     waiting = pending_cooldown(session['root'])
     if waiting: raise UpstreamFailure(waiting)
     headers = dict(session['manifest'] if manifest else session['media'])

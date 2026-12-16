@@ -30,7 +30,7 @@ def main():
     assert list(selected(service.catalog(c),service.config(c)))
   service.edit('settings',{**payload,'probe_mode':'pipeline','min_speed':50,'min_height':480})
   def probe(*args):
-   assert service.job['probe_policy']==dict(criteria='both',min_speed=50,min_height=480)
+   assert service.job['probe_policy']==dict(criteria='both',min_speed=50,min_height=480,realtime_margin=1.2,max_stall_ratio=0.0)
    return copy.deepcopy(result)
   with patch.object(service,'probe',side_effect=probe),patch.object(service,'gateway_delay',return_value=0):
    service.job.update(running=True,stop_line=False,stop_queue=False)
