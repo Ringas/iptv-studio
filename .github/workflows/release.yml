@@ -79,7 +79,8 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$HUB_TOKEN" | skopeo login --username talktoo --password-stdin docker.io
-          trap 'skopeo logout docker.io >/dev/null' EXIT
+          printf '%s' "$HUB_TOKEN" | docker login --username talktoo --password-stdin
+          trap 'skopeo logout docker.io >/dev/null; docker logout >/dev/null' EXIT
           python3 - <<'PYCODE'
           import json,tarfile
           from pathlib import Path
@@ -128,7 +129,8 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$HUB_TOKEN" | skopeo login --username talktoo --password-stdin docker.io
-          trap 'skopeo logout docker.io >/dev/null' EXIT
+          printf '%s' "$HUB_TOKEN" | docker login --username talktoo --password-stdin
+          trap 'skopeo logout docker.io >/dev/null; docker logout >/dev/null' EXIT
           skopeo copy --all --preserve-digests "docker://$IMAGE:$TAG" "docker://$IMAGE:latest"
           version_digest=$(skopeo inspect --raw "docker://$IMAGE:$TAG" | sha256sum | cut -d' ' -f1)
           latest_digest=$(skopeo inspect --raw "docker://$IMAGE:latest" | sha256sum | cut -d' ' -f1)
