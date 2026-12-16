@@ -19,6 +19,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: 准备精简运行包和验证工具
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
           tag=$(head -n1 .github/release-version)
@@ -28,6 +30,8 @@ jobs:
           python3 scripts/package_release.py "$tag" "$OUT"
           python3 scripts/build_demo.py
           sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+          test -n "$HUB_TOKEN"
+          printf '%s' "$HUB_TOKEN" | docker login --username talktoo --password-stdin
           docker pull moby/buildkit:buildx-stable-1
           echo "BUILDKIT_IMAGE=$(docker inspect moby/buildkit:buildx-stable-1 --format '{{index .RepoDigests 0}}')" >> "$GITHUB_ENV"
       - name: 独立构建默认 gzip 与 gzip9 对照
@@ -66,3 +70,6 @@ jobs:
             /tmp/iptv-release-candidate/SHA256SUMS
             /tmp/iptv-release-candidate/iptv-studio-*.zip
           retention-days: 7
+      - name: 退出 Docker 登录
+        if: always()
+        run: docker logout >/dev/null 2>&1 || true
