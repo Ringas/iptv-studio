@@ -127,6 +127,9 @@ def config(c):
     cfg['probe_schedule_effective']=probe_schedule_from_settings(cfg)
     # Explicitly saved UI choice wins; environment is only an initial fallback.
     cfg['probe_workers']=2 if str(cfg.get('probe_workers',os.getenv('IPTV_PROBE_WORKERS','1')))=='2' else 1
+    cfg['public_base_env']=PUBLIC_BASE_ENV
+    cfg['public_base_locked']=bool(PUBLIC_BASE_ENV)
+    cfg['public_base_declared']=PUBLIC_BASE_ENV or (cfg.get('public_base_url') or '')
     return cfg
 def retain_legacy_results(c, cfg):
     # Older records lack a stored conclusion; retain the displayed result, not a rule.
@@ -150,6 +153,28 @@ def hours_value(value,label='更新间隔'):
     if not math.isfinite(hours) or not (hours==0 or 1/60<=hours<=720):
         raise ValueError(f'{label}应为 0（关闭），或 1 分钟至 720 小时')
     return hours
+
+PUBLIC_BASE_ERROR='对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码'
+
+def normalize_public_base(value):
+    if value is None: value=''
+    if not isinstance(value,str): raise ValueError('对外访问地址无效')
+    base=value.strip()
+    if not base: return ''
+    try:
+        parsed=urlsplit(base)
+        port=parsed.port
+    except ValueError:
+        raise ValueError(PUBLIC_BASE_ERROR)
+    if (parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path not in ('','/') or parsed.query or parsed.fragment
+            or (port is not None and not 0<port<65536)):
+        raise ValueError(PUBLIC_BASE_ERROR)
+    return parsed.scheme+'://'+parsed.netloc
+
+# Deployment-managed external address (same model as ADMIN_PASSWORD): when set it
+# overrides the page value and locks the page field.
+PUBLIC_BASE_ENV=normalize_public_base(os.getenv('PUBLIC_BASE_URL',''))
 
 TIME_PATTERN=re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
 
@@ -1394,19 +1419,9 @@ def edit(kind,p,queue_refresh=False):
             probe_hours=probe_rule['hours'] if probe_rule['mode']=='interval' else float(cfg.get('probe_schedule_hours') or 24)
             probe_days=probe_rule.get('days',cfg.get('probe_schedule_days') or [0,1,2,3,4,5,6])
             probe_times=probe_rule.get('times',cfg.get('probe_schedule_times') or ['06:00','18:00'])
-            base=p.get('public_base_url',cfg.get('public_base_url',''))
-            if base is None:base=''
-            if not isinstance(base,str):raise ValueError('对外访问地址无效')
-            base=base.strip()
-            if base:
-                try:
-                    parsed=urlsplit(base)
-                    port=parsed.port
-                except ValueError:
-                    raise ValueError('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码')
-                if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment or (port is not None and not 0<port<65536):
-                    raise ValueError('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码')
-                base=parsed.scheme+'://'+parsed.netloc
+            if 'public_base_url' in p and PUBLIC_BASE_ENV:
+                raise ValueError('对外访问地址由部署配置（PUBLIC_BASE_URL）管理')
+            base=normalize_public_base(p.get('public_base_url',cfg.get('public_base_url','')))
             updated={**cfg,'criteria':criteria,'min_speed':speed,'min_height':height,'logo_beauty':beauty,
                      'probe_mode':method,'minutes':minutes,
                      'probe_schedule_mode':probe_rule['mode'],'probe_schedule_hours':probe_hours,

@@ -72,6 +72,8 @@ assert '.pref-save{display:flex;align-items:center;justify-content:flex-end' in 
 assert '<option value="times">按时间表</option>' not in ui.split("name=\"frequency\"",1)[1].split('</select>',1)[0]
 assert 'source_day' not in ui and 'sourceTimeList' not in ui and 'addSourceTime' not in ui
 assert 'name=\"frequency\"' in ui and '自定义更新间隔' in ui
+ui_public='public_base_locked' in ui and 'PUBLIC_BASE_URL' in ui and '留空自动' not in html and '留空自动' not in ui
+assert ui_public
 assert 'TZ:' not in Path('compose.yaml').read_text()
 assert 'TZ=Asia/Shanghai' in Path('Dockerfile').read_text()
 print('通过：设置分区左右均衡、更新/检测计划独立、更新后检测归更新计划、对外访问独立保存、开关与辅助名称保留、默认 Compose 时区检查通过')

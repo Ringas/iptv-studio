@@ -7,6 +7,15 @@ services:
       - "8787:8787"
     environment:
       PORT: "8787"
+      # 可选：固定管理密码（不设则在页面「访问控制」设置）
+      # ADMIN_PASSWORD: "请改成强密码"
+      # 可选：对外访问地址；设置后自动放行该域名跨网络访问，并锁定页面「对外访问」
+      # PUBLIC_BASE_URL: "https://iptv.example.com"
+      # 高级兼容：放行任意 Host 的跨网络访问；常规部署无需设置
+      # ALLOW_PUBLIC_ACCESS: "1"
+      # 可选：并发连接上限（默认 128）与连接读写空闲超时秒数（默认 30）
+      # IPTV_MAX_CONNECTIONS: "128"
+      # IPTV_REQUEST_TIMEOUT: "30"
     volumes:
       - ./data:/app/data
     restart: always

@@ -1,4 +1,5 @@
 import base64
+import binascii
 import hmac
 import hashlib
 import ipaddress
@@ -30,6 +31,21 @@ AUTH_KEY=secrets.token_bytes(32)
 verified_login=None
 LAN_RANGES=tuple(map(ipaddress.ip_network,('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','169.254.0.0/16','fc00::/7','fe80::/10')))
 FORMATS={'m3u':'application/vnd.apple.mpegurl','txt':'text/plain','json':'application/json','xml':'application/xml'}
+PASSWORD_MIN_LENGTH=8
+
+def _bounded_env_int(name,default,minimum):
+    try:value=int(os.getenv(name,str(default)))
+    except (TypeError,ValueError):value=default
+    return max(minimum,value)
+
+# Throttle failed management logins per source address (default: 5 failures / 5 minutes).
+AUTH_MAX_FAILURES=_bounded_env_int('IPTV_AUTH_MAX_FAILURES',5,1)
+AUTH_WINDOW_SECONDS=_bounded_env_int('IPTV_AUTH_WINDOW_SECONDS',300,1)
+AUTH_FAILURES={}
+AUTH_FAILURE_LOCK=threading.Lock()
+# Data-plane safeguards stay generous for HLS/IPTV traffic and remain tunable per deployment.
+REQUEST_TIMEOUT=_bounded_env_int('IPTV_REQUEST_TIMEOUT',30,1)
+MAX_CONNECTIONS=_bounded_env_int('IPTV_MAX_CONNECTIONS',128,1)
 
 def lan_address(value):
     try:
@@ -50,16 +66,44 @@ def published_relay(name):
                     return line['url'],ch['name'],line.get('options',[])
     return None
 
+def external_host_allowed(host,base):
+    if not base or not host or '@' in host:return False
+    try:
+        target=urlsplit(base)
+        incoming=urlsplit('//'+host)
+        target_host=(target.hostname or '').rstrip('.').lower()
+        incoming_host=(incoming.hostname or '').rstrip('.').lower()
+        if not target_host or target_host!=incoming_host:return False
+        if incoming.port is not None and incoming.port!=(target.port or (443 if target.scheme=='https' else 80)):return False
+    except ValueError:return False
+    # Only a non-LAN host name declared by the operator unlocks cross-network access;
+    # LAN/localhost requests are already covered by local_request().
+    return target_host!='localhost' and not lan_address(target_host)
+
 def public_base(handler,settings=None):
     if settings is None:
         with db() as c:settings=config(c)
-    configured=(settings.get('public_base_url') or '').strip()
-    if configured:return configured.rstrip('/')
-    return (os.getenv('PUBLIC_BASE_URL') or 'http://'+handler.headers.get('Host','localhost')).rstrip('/')
+    declared=settings.get('public_base_declared')
+    if declared is None:declared=settings.get('public_base_env') or settings.get('public_base_url') or ''
+    declared=declared.strip().rstrip('/')
+    host=handler.headers.get('Host','').strip() if handler is not None else ''
+    # Visiting through the declared external host uses that canonical address (scheme/port);
+    # LAN/localhost visits keep using the origin the client actually reached.
+    if declared and external_host_allowed(host,declared):return declared
+    if host:return ('http://'+host).rstrip('/')
+    return declared or 'http://localhost'
 
 class Handler(BaseHTTPRequestHandler):
+    timeout=REQUEST_TIMEOUT
+    server_version='iptv-studio'
+    sys_version=''
+
+    def version_string(self):
+        return 'iptv-studio'
+
     def handle_one_request(self):
         self.request_started=time.monotonic()
+        self.security_reason=None
         with bind(request_id=secrets.token_hex(4)):
             return super().handle_one_request()
 
@@ -67,22 +111,42 @@ class Handler(BaseHTTPRequestHandler):
         path=urlsplit(getattr(self,'path','')).path
         known=path if path in ('/health','/api/status','/api/state','/api/logs','/api/play','/api/play-media','/api/play-status','/api/job','/api/stop-probe') else '/其他请求'
         level='WARNING' if isinstance(code,int) and code>=400 and path not in ('/api/play','/api/play-media') else 'DEBUG'
-        event('http.response',f'网页请求返回 HTTP {code}',level,method=getattr(self,'command',''),path=known,http_status=code,elapsed_ms=round((time.monotonic()-getattr(self,'request_started',time.monotonic()))*1000),tip='请检查访问权限或操作地址；持续失败时查看诊断日志' if level=='WARNING' else '')
+        fields={'method':getattr(self,'command',''),'path':known,'http_status':code,
+                'elapsed_ms':round((time.monotonic()-getattr(self,'request_started',time.monotonic()))*1000),
+                'tip':'请检查访问权限或操作地址；持续失败时查看诊断日志' if level=='WARNING' else ''}
+        reason=getattr(self,'security_reason',None)
+        if reason:
+            fields['reason']=reason
+            fields['client_ip']=self.client_address[0]
+        event('http.response',f'网页请求返回 HTTP {code}',level,**fields)
 
     def log_message(self,*args):
         # BaseHTTPRequestHandler otherwise prints raw query strings and every poll.
         pass
 
-    def send(self,code,body,ctype,filename=None):
+    def end_headers(self):
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Content-Security-Policy',"frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+        self.send_header('Referrer-Policy','no-referrer')
+        self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
+        super().end_headers()
+
+    def send(self,code,body,ctype,filename=None,headers=None):
         if isinstance(body,str): body=body.encode()
         self.send_response(code)
         self.send_header('Content-Type',ctype if ctype=='image/png' else ctype+'; charset=utf-8')
         self.send_header('Content-Length',str(len(body)))
-        self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Cache-Control','no-store')
         if filename: self.send_header('Content-Disposition','attachment; filename="'+filename+'"')
+        for name,value in (headers or {}).items(): self.send_header(name,value)
         self.end_headers()
         self.wfile.write(body)
+
+    def deny(self,reason,code=403,body='访问被拒绝',headers=None):
+        # Detailed denial reasons belong in server logs only; never echo them to clients.
+        self.security_reason=f'{reason}（来源 {self.client_address[0]}）'
+        self.send(code,body,'text/plain',headers=headers)
 
     def local_request(self):
         host=urlsplit('//'+self.headers.get('Host','')).hostname
@@ -91,8 +155,39 @@ class Handler(BaseHTTPRequestHandler):
     def allow_network(self):
         if PUBLIC_ACCESS or self.local_request():
             return True
-        self.send(403,'请使用 NAS 的局域网 IP 访问','text/plain')
+        with db() as c:declared=config(c).get('public_base_declared','')
+        if external_host_allowed(self.headers.get('Host',''),declared):
+            return True
+        self.deny('未配置对外访问地址' if not declared else '请求 Host 与对外访问地址不匹配')
         return False
+
+    def auth_retry_after(self):
+        key=self.client_address[0]
+        now=time.monotonic()
+        with AUTH_FAILURE_LOCK:
+            entries=[stamp for stamp in AUTH_FAILURES.get(key,()) if now-stamp<AUTH_WINDOW_SECONDS]
+            if entries:AUTH_FAILURES[key]=entries
+            else:AUTH_FAILURES.pop(key,None)
+            if len(entries)>=AUTH_MAX_FAILURES:
+                return max(1,int(AUTH_WINDOW_SECONDS-(now-entries[0]))+1)
+        return 0
+
+    def auth_record_failure(self):
+        key=self.client_address[0]
+        now=time.monotonic()
+        with AUTH_FAILURE_LOCK:
+            entries=[stamp for stamp in AUTH_FAILURES.get(key,()) if now-stamp<AUTH_WINDOW_SECONDS]
+            entries.append(now)
+            AUTH_FAILURES[key]=entries
+            if len(AUTH_FAILURES)>512:
+                cutoff=now-AUTH_WINDOW_SECONDS
+                for other,stamps in list(AUTH_FAILURES.items()):
+                    kept=[stamp for stamp in stamps if stamp>=cutoff]
+                    if kept:AUTH_FAILURES[other]=kept
+                    else:AUTH_FAILURES.pop(other,None)
+
+    def auth_clear_failures(self):
+        with AUTH_FAILURE_LOCK:AUTH_FAILURES.pop(self.client_address[0],None)
 
     def auth(self,connection=None):
         global verified_login
@@ -100,12 +195,16 @@ class Handler(BaseHTTPRequestHandler):
             with db() as c: return self.auth(c)
         record=None if PASSWORD else connection.execute('select salt,verifier from admin_access where id=1').fetchone()
         if PASSWORD or record:
+            retry=self.auth_retry_after()
+            if retry:
+                self.deny('管理台认证失败次数过多，已临时限制',code=429,body='请求过多，请稍后重试',headers={'Retry-After':str(retry)})
+                return False
             header=self.headers.get('Authorization','')
             valid=False
             if header.startswith('Basic '):
                 try:
                     user,separator,secret=base64.b64decode(header[6:],validate=True).partition(b':')
-                except ValueError:
+                except (ValueError,binascii.Error):
                     user=separator=secret=b''
                 if user==b'admin' and separator and secret:
                     if PASSWORD:
@@ -118,13 +217,15 @@ class Handler(BaseHTTPRequestHandler):
                         if not valid:
                             valid=hmac.compare_digest(hashlib.pbkdf2_hmac('sha256',secret,salt,600000),verifier)
                             if valid: verified_login=stamp
-            if not valid:
-                self.send_response(401)
-                self.send_header('WWW-Authenticate','Basic realm="IPTV Hub", charset="UTF-8"')
-                self.end_headers()
-                return False
+            if valid:
+                self.auth_clear_failures()
+                return True
+            if header:self.auth_record_failure()
+            self.deny('管理台认证信息无效' if header else '未提供管理台认证凭据',code=401,body='需要登录',
+                      headers={'WWW-Authenticate':'Basic realm="IPTV Hub", charset="UTF-8"'})
+            return False
         elif not self.local_request():
-            self.send(403,'请先在局域网设置管理密码，再从公网访问管理台','text/plain')
+            self.deny('管理台未设置访问密码，已拒绝跨网络访问')
             return False
         return True
 
@@ -325,8 +426,11 @@ class Handler(BaseHTTPRequestHandler):
                 value=payload.get('password')
                 if not isinstance(value,str) or len(value.encode())>1024:
                     raise ValueError('密码无效或超过 1024 字节')
+                if value and (len(value)<PASSWORD_MIN_LENGTH or not value.strip()):
+                    raise ValueError(f'访问密码至少 {PASSWORD_MIN_LENGTH} 位，且不能全为空格')
                 if not value and not self.local_request():
-                    self.send(403,'请在局域网内关闭访问密码','text/plain');return
+                    self.deny('仅允许在局域网内关闭访问密码')
+                    return
                 with db() as c:
                     c.execute('begin immediate')
                     if not self.auth(c):return
@@ -361,6 +465,36 @@ class Handler(BaseHTTPRequestHandler):
             diagnostic_exception('http.error','处理操作时发生内部错误',exc)
             self.send(500,'服务内部错误，请查看同一时间的运行日志','text/plain')
 
+class LimitedHTTPServer(ThreadingHTTPServer):
+    # Bounded threads protect the service from connection floods and slow clients.
+    daemon_threads=True
+    request_queue_size=max(64,MAX_CONNECTIONS)
+    max_connections=MAX_CONNECTIONS
+
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._slots=threading.BoundedSemaphore(self.max_connections)
+
+    def process_request(self,request,client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self,request,client_address):
+        try:
+            super().process_request_thread(request,client_address)
+        finally:
+            self._slots.release()
+
 if __name__=='__main__':
     init()
     if not PASSWORD and not LAN_NO_PASSWORD and HOST not in ('localhost','127.0.0.1','::1'):
@@ -369,7 +503,9 @@ if __name__=='__main__':
         PASSWORD=key.read_text(encoding='utf-8').strip()
         if not PASSWORD: raise ValueError('管理员密码为空')
         event('server.password','已生成管理员密码文件，请在本机数据目录查看')
-    server=ThreadingHTTPServer((HOST,PORT),Handler)
+    if PASSWORD and (len(PASSWORD)<PASSWORD_MIN_LENGTH or not PASSWORD.strip()):
+        event('server.password','部署配置的管理密码少于 8 位，建议使用更强的密码','WARNING')
+    server=LimitedHTTPServer((HOST,PORT),Handler)
     if os.getenv('STUDIO_PREVIEW')!='1':
         threading.Thread(target=scheduler,daemon=True).start()
     drain_refresh_queue()

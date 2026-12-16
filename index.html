@@ -111,8 +111,8 @@
       <form id="publicBaseForm" class="pref-panel side-form" aria-labelledby="publicTitle">
         <h2 id="publicTitle">对外访问</h2>
         <label for="publicBaseUrl">对外访问地址</label>
-        <input id="publicBaseUrl" name="public_base_url" type="url" placeholder="留空自动" spellcheck="false" autocomplete="off" aria-describedby="publicBaseHint">
-        <small id="publicBaseHint">生成订阅、节目单、台标与中继链接时使用的完整地址；留空自动使用当前访问地址，例如 https://iptv.example.com。</small>
+        <input id="publicBaseUrl" name="public_base_url" type="url" placeholder="留空仅允许局域网访问" spellcheck="false" autocomplete="off" aria-describedby="publicBaseHint">
+        <small id="publicBaseHint">填写后仅该域名（含端口）可跨网络访问，并用于该域名访问时的订阅、节目单、台标与中继链接；局域网访问仍使用局域网地址。留空默认仅允许局域网访问，例如 https://iptv.example.com。</small>
         <div class="side-form-actions"><span id="publicBaseStatus" role="status"></span><button id="savePublicBase" type="submit">保存访问地址</button></div>
       </form>
       <form id="accessForm" class="pref-panel side-form" aria-labelledby="accessTitle">

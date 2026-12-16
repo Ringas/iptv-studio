@@ -126,7 +126,7 @@ function applyHelp(root=document){
   ['#autoProbe','仅在定时更新成功后自动检测本次更新的线路。'],
   ['#addProbeScheduleTime','添加一个自动检测的时间点。'],
   ['[data-probe-weekdays]','快速选择每天或工作日。'],
-  ['#publicBaseUrl','生成订阅、节目单、台标和中继链接时使用的对外地址；留空自动使用当前访问地址。'],
+  ['#publicBaseUrl','填写后仅该域名（含端口）可跨网络访问，并用于该域名访问时的订阅、节目单、台标与中继链接；局域网访问仍使用局域网地址。'],
   ['#retryPlayer','重新连接当前线路并尝试播放。'],
   ['#logKind','切换要查看的记录类型，清除操作也只作用于该类型。'],
   ['#channelEdit','展开频道改名、分组、台标和节目单设置。'],
@@ -179,6 +179,7 @@ async function reload(live=false){
  renderFeeds();
  const cfg=state.settings,f=$('schedule').elements;
  renderAccess(state.password_mode);
+ renderPublicBase(cfg);
  if(!settingsDirty){
    const probeSchedule=cfg.probe_schedule_effective||{mode:'off'};
    const probeMode=probeSchedule.mode==='times'?'times':probeSchedule.mode==='off'?'off':'interval';
@@ -188,8 +189,7 @@ async function reload(live=false){
    const probeDays=probeSchedule.mode==='times'?probeSchedule.days:(cfg.probe_schedule_days||[0,1,2,3,4,5,6]);
    document.querySelectorAll('#probeScheduleDays input[name="probe_day"]').forEach(box=>{box.checked=probeDays.includes(Number(box.value));});
    setTimeRows($('probeScheduleTimes'),probeSchedule.mode==='times'?probeSchedule.times:(cfg.probe_schedule_times||['06:00','18:00']));
-   $('publicBaseUrl').value=cfg.public_base_url||'';
-   $('publicBaseUrl').placeholder='留空自动'+(cfg.public_base_effective?'：'+cfg.public_base_effective:'');
+   $('publicBaseUrl').value=cfg.public_base_locked?(cfg.public_base_env||''):(cfg.public_base_url||'');
    f.probe_mode.value=probeModeChoice(cfg);f.criteria.value=cfg.criteria;f.min_height.value=cfg.min_height;f.min_speed.value=cfg.min_speed;
    f.logo_beauty.value=cfg.logo_beauty||'off';f.mode.value=cfg.mode;f.auto_probe.checked=cfg.auto_probe;f.relay_publish.checked=Boolean(cfg.relay_publish);
    updateCriteriaFields();
@@ -204,9 +204,18 @@ const selections={lines:new Set(),channels:new Set()};
 function renderAccess(mode){
  const locked=mode==='deployment',enabled=mode==='enabled';
  $('accessPassword').disabled=locked;
- $('accessPassword').placeholder=locked?'已由部署配置设置':enabled?'输入新密码，留空可关闭':'留空表示无密码';
+ $('accessPassword').placeholder=locked?'已由部署配置设置':enabled?'输入新密码（至少 8 位），留空可关闭':'输入新密码（至少 8 位）';
  $('savePassword').disabled=locked||(!enabled&&!$('accessPassword').value);
- $('accessHint').textContent=locked?'密码由部署配置管理。登录账号为 admin。':(enabled?'已开启。':'当前免密码。')+'设置后用 admin 登录管理台，播放器订阅仍可直接使用。';
+ $('accessHint').textContent=locked?'密码由部署配置管理。登录账号为 admin。':(enabled?'已开启。':'当前免密码。')+'密码至少 8 位；多次登录失败会临时限制当前来源，设置后用 admin 登录管理台，播放器订阅仍可直接使用。';
+}
+function renderPublicBase(cfg){
+ const locked=Boolean(cfg.public_base_locked);
+ $('publicBaseUrl').disabled=locked;
+ $('publicBaseUrl').placeholder=locked?'已由部署配置设置':'留空仅允许局域网访问';
+ $('savePublicBase').disabled=locked;
+ $('publicBaseHint').textContent=locked
+  ?'由部署配置 PUBLIC_BASE_URL 管理：已允许该域名（含端口）跨网络访问，并作为该域名访问时的订阅、节目单、台标与中继链接前缀；局域网访问仍使用局域网地址。'
+  :'填写后仅该域名（含端口）可跨网络访问，并用于该域名访问时的订阅、节目单、台标与中继链接；局域网访问仍使用局域网地址。留空默认仅允许局域网访问，例如 https://iptv.example.com。';
 }
 $('accessPassword').oninput=()=>renderAccess(state.password_mode);
 $('accessForm').onsubmit=safely(async e=>{
@@ -1683,9 +1692,9 @@ $('publicBaseForm').onsubmit=safely(async e=>{
    await api('settings',{public_base_url:base});
    state.settings.public_base_url=base;
    await reload();
-   $('publicBaseStatus').textContent=base?'已保存':'已保存 · 留空自动';
-   notice(base?'对外访问地址已保存，将用于订阅与中继链接。':'对外访问地址已清空，将自动使用当前访问地址。');
- }finally{button.disabled=false;}
+   $('publicBaseStatus').textContent=base?'已保存':'已保存 · 仅允许局域网访问';
+   notice(base?'对外访问地址已保存：已允许该域名跨网络访问，并用于生成链接。':'对外访问地址已清空：仅允许局域网访问。');
+ }finally{renderPublicBase(state.settings);}
 });
 $('addProbeScheduleTime').onclick=()=>{
  const list=$('probeScheduleTimes');

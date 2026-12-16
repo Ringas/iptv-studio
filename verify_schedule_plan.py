@@ -107,6 +107,8 @@ def storage_checks():
         assert cfg['probe_schedule_effective'] == probe_rule
         assert cfg['probe_next'] == service.next_run(probe_rule, True, base)
         assert cfg['public_base_url'] == 'https://iptv.example.com'
+        assert cfg['public_base_declared'] == 'https://iptv.example.com'
+        assert cfg['public_base_locked'] is False and cfg['public_base_env'] == ''
         # Diagnostics/activation options cannot be weakened by stale payload keys.
         assert cfg['strict'] is True and cfg['realtime_margin'] == 1.2 and cfg['max_stall_ratio'] == 0.0
         assert qualification_policy(cfg) == {'criteria': 'both', 'min_speed': 100, 'min_height': 720,
@@ -164,7 +166,32 @@ def storage_checks():
             service.edit('settings', {'public_base_url': ''})
         with service.db() as c:
             cfg = service.config(c)
-        assert cfg['public_base_url'] == '' and cfg['minutes'] == 210
+        assert cfg['public_base_url'] == '' and cfg['public_base_declared'] == '' and cfg['minutes'] == 210
+
+        # Deployment PUBLIC_BASE_URL behaves like ADMIN_PASSWORD: overrides and locks the page value.
+        with patch.object(service, 'PUBLIC_BASE_ENV', 'https://env.example.com'):
+            with service.db() as c:
+                cfg = service.config(c)
+            assert cfg['public_base_locked'] is True
+            assert cfg['public_base_env'] == 'https://env.example.com'
+            assert cfg['public_base_declared'] == 'https://env.example.com'
+            assert cfg['public_base_url'] == ''
+            try:
+                service.edit('settings', {'public_base_url': 'https://page.example.com'})
+            except ValueError as exc:
+                assert 'PUBLIC_BASE_URL' in str(exc)
+            else:
+                raise AssertionError('page value accepted while deployment-managed')
+            with service.db() as c:
+                assert service.config(c)['public_base_url'] == ''
+            with patch.object(service.time, 'time', return_value=base):
+                service.edit('settings', {'hours': 3.5})
+            with service.db() as c:
+                cfg = service.config(c)
+            assert cfg['public_base_url'] == '' and cfg['minutes'] == 210
+        with service.db() as c:
+            cfg = service.config(c)
+            assert cfg['minutes'] == 210 and cfg['public_base_locked'] is False and cfg['public_base_declared'] == ''
 
         # Per-source override mirrors the update plan: interval only, no weekly times.
         custom_rule = {'mode': 'interval', 'hours': 2.5}
@@ -333,14 +360,41 @@ def scheduler_checks():
 
 def public_base_checks():
     import app
-    handler = SimpleNamespace(headers={'Host': '192.168.1.5:8788'})
-    with patch.dict(os.environ, {}, clear=False):
-        os.environ.pop('PUBLIC_BASE_URL', None)
-        assert app.public_base(handler, {'public_base_url': ''}) == 'http://192.168.1.5:8788'
-        assert app.public_base(handler, {'public_base_url': 'https://iptv.example.com/'}) == 'https://iptv.example.com'
-        os.environ['PUBLIC_BASE_URL'] = 'https://env.example.com/'
-        assert app.public_base(handler, {'public_base_url': ''}) == 'https://env.example.com'
-        assert app.public_base(handler, {'public_base_url': 'http://lan.example:8080'}) == 'http://lan.example:8080'
+    def handler(host):
+        return SimpleNamespace(headers={'Host': host})
+    declared = {'public_base_url': '', 'public_base_declared': 'https://iptv.example.com'}
+    # LAN access keeps the LAN origin even when an external address is declared.
+    assert app.public_base(handler('192.168.1.5:8788'), {'public_base_url': ''}) == 'http://192.168.1.5:8788'
+    assert app.public_base(handler('192.168.1.5:8788'), declared) == 'http://192.168.1.5:8788'
+    assert app.public_base(handler('localhost:8788'), declared) == 'http://localhost:8788'
+    # Domain access that matches the declaration uses the canonical external address.
+    assert app.public_base(handler('iptv.example.com'), declared) == 'https://iptv.example.com'
+    assert app.public_base(handler('IPTV.EXAMPLE.COM:443'), declared) == 'https://iptv.example.com'
+    assert app.public_base(handler('other.example.com'), declared) == 'http://other.example.com'
+    with_port = {'public_base_url': '', 'public_base_declared': 'https://cctv.wozo.cc:59364'}
+    assert app.public_base(handler('cctv.wozo.cc:59364'), with_port) == 'https://cctv.wozo.cc:59364'
+    assert app.public_base(handler('cctv.wozo.cc'), with_port) == 'https://cctv.wozo.cc:59364'
+    assert app.public_base(handler('cctv.wozo.cc:443'), with_port) == 'http://cctv.wozo.cc:443'
+    # Env declaration wins over a saved page value, and LAN visits still stay local.
+    env_declared = {'public_base_url': 'https://page.example.com', 'public_base_declared': 'https://env.example.com'}
+    assert app.public_base(handler('env.example.com'), env_declared) == 'https://env.example.com'
+    assert app.public_base(handler('page.example.com'), env_declared) == 'http://page.example.com'
+    assert app.public_base(handler('192.168.1.5:8788'), env_declared) == 'http://192.168.1.5:8788'
+    # Host allowlist matches host and port, rejects spoofing and LAN declarations.
+    assert app.external_host_allowed('cctv.wozo.cc:59364', 'https://cctv.wozo.cc:59364')
+    assert app.external_host_allowed('CCTV.WOZO.CC:59364', 'https://cctv.wozo.cc:59364')
+    assert app.external_host_allowed('cctv.wozo.cc', 'https://cctv.wozo.cc:59364')
+    assert not app.external_host_allowed('cctv.wozo.cc:443', 'https://cctv.wozo.cc:59364')
+    assert not app.external_host_allowed('evil.example:59364', 'https://cctv.wozo.cc:59364')
+    assert not app.external_host_allowed('cctv.wozo.cc:59364?x=1@evil.example', 'https://cctv.wozo.cc:59364')
+    assert app.external_host_allowed('iptv.example.com', 'https://iptv.example.com')
+    assert app.external_host_allowed('iptv.example.com:443', 'https://iptv.example.com')
+    assert not app.external_host_allowed('iptv.example.com:444', 'https://iptv.example.com')
+    assert app.external_host_allowed('203.0.113.9:8788', 'http://203.0.113.9:8788')
+    assert not app.external_host_allowed('192.168.1.5:8788', 'http://192.168.1.5:8788')
+    assert not app.external_host_allowed('localhost:8788', 'http://localhost:8788')
+    assert not app.external_host_allowed('cctv.wozo.cc:59364', '')
+    assert not app.external_host_allowed('example.com:abc', 'https://example.com')
 
 
 if __name__ == '__main__':
@@ -349,4 +403,4 @@ if __name__ == '__main__':
     storage_checks()
     scheduler_checks()
     public_base_checks()
-    print('PASS: 更新计划仅保留更新间隔（0 关闭）；检测计划支持更新后检测与定时检测（间隔/时间表/关闭）并按时触发；对外访问地址保存校验与留空自动生效。')
+    print('PASS: 更新计划仅保留更新间隔（0 关闭）；检测计划支持更新后检测与定时检测（间隔/时间表/关闭）并按时触发；对外访问地址保存校验、声明域名跨网准入、部署锁定与按访问方式生成链接前缀均生效。')
