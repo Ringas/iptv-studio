@@ -101,7 +101,7 @@ docker compose logs --tail=100 -f iptv-studio
 2. 访问密码：在局域网内打开「设置与订阅 → 访问控制」设置密码（账号 `admin`），跨网络进入管理台时必须输入；也可用环境变量 `ADMIN_PASSWORD` 固定密码（设置后页面锁定）。
 3. 反向代理需保留原始 `Host` 透传，HTTPS 由反向代理终止。`/live.m3u` 等订阅接口不需要管理台密码，能访问该对外地址的人可直接获取；若需限制，请在反向代理或 VPN 层加认证或白名单。
 
-管理台密码至少 8 位（`ADMIN_PASSWORD` 过短时启动日志会警告）。登录失败按来源 IP 限速（默认 5 次/5 分钟，超过返回 429 并附 `Retry-After`），拒绝原因只写入 `docker logs` 而不返回页面/接口；响应带点击劫持与内容嗅探等安全头，连接默认 30 秒超时、并发上限 128（可用 `IPTV_REQUEST_TIMEOUT`、`IPTV_MAX_CONNECTIONS` 调整）。登录限速不影响播放器订阅与中继流量。经反向代理访问时来源 IP 是代理地址，若被恶意尝试临时限流，可从局域网直连管理台处理或等待窗口结束，并建议在反向代理层额外限速与限制来源。
+管理台密码至少 8 位（`ADMIN_PASSWORD` 过短时启动日志会警告）。关闭密码只能在局域网内操作（跨网络留空保存会被拒绝）；默认局域网访问免密码，需要时设 `LAN_NO_PASSWORD=0` 强制局域网也用密码。登录失败按来源 IP 限速（默认 5 次/5 分钟，超过返回 429 并附 `Retry-After`），拒绝原因只写入 `docker logs` 而不返回页面/接口；响应带点击劫持与内容嗅探等安全头，连接默认 30 秒超时、并发上限 128（可用 `IPTV_REQUEST_TIMEOUT`、`IPTV_MAX_CONNECTIONS` 调整）。登录限速不影响播放器订阅与中继流量。经反向代理访问时来源 IP 是代理地址，若被恶意尝试临时限流，可从局域网直连管理台处理或等待窗口结束，并建议在反向代理层额外限速与限制来源。
 
 `ALLOW_PUBLIC_ACCESS: "1"` 仅用于兼容/特殊场景（例如直接使用公网 IP、多域名、VPN 入口），会放行任意 Host 的跨网络访问；常规域名部署使用 `PUBLIC_BASE_URL` 或页面「对外访问」即可，无需设置。请勿把家庭订阅或凭证写入公开说明。
 
@@ -115,6 +115,7 @@ docker compose logs --tail=100 -f iptv-studio
 | `PUBLIC_BASE_URL` | 空 | 可选，部署级对外访问地址；设置后自动放行该域名跨网络访问并锁定页面「对外访问」 |
 | `ALLOW_PUBLIC_ACCESS` | 空 | 高级兼容，`1` 放行任意 Host 的跨网络访问 |
 | `IPTV_AUTH_MAX_FAILURES` / `IPTV_AUTH_WINDOW_SECONDS` | `5` / `300` | 管理台登录失败限速阈值与窗口秒数，一般无需修改 |
+| `LAN_NO_PASSWORD` | `1` | 默认局域网访问免密码；设为 `0` 后局域网访问管理台也需密码 |
 | `IPTV_MAX_CONNECTIONS` | `128` | 并发连接上限；观看人数多或弱网客户端多时可调大 |
 | `IPTV_REQUEST_TIMEOUT` | `30` | 连接读写空闲超时（秒）；弱网环境可调大 |
 | `IPTV_TRANSPORT_LOCAL_ADDR` | 空 | UDP/RTP/组播时指定接收网卡地址（通常需 host 网络模式） |

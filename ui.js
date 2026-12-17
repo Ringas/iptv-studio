@@ -203,16 +203,24 @@ async function reload(live=false){
 const selections={lines:new Set(),channels:new Set()};
 function renderAccess(mode){
  const locked=mode==='deployment',enabled=mode==='enabled';
+ const badge=$('accessState');
+ badge.hidden=false;
+ badge.dataset.state=locked?'deployment':enabled?'on':'off';
+ badge.textContent=locked?'由部署配置管理':enabled?'已开启':'免密码';
  $('accessPassword').disabled=locked;
- $('accessPassword').placeholder=locked?'已由部署配置设置':enabled?'输入新密码（至少 8 位），留空可关闭':'输入新密码（至少 8 位）';
+ $('accessPassword').placeholder=locked?'已由部署配置设置':enabled?'输入新密码（至少 8 位），留空保存可关闭':'输入新密码（至少 8 位）';
  $('savePassword').disabled=locked||(!enabled&&!$('accessPassword').value);
- $('accessHint').textContent=locked?'密码由部署配置管理。登录账号为 admin。':(enabled?'已开启。':'当前免密码。')+'密码至少 8 位；多次登录失败会临时限制当前来源，设置后用 admin 登录管理台，播放器订阅仍可直接使用。';
+ $('accessHint').textContent=locked?'由环境变量 ADMIN_PASSWORD 管理，页面不可修改；登录账号为 admin。'
+  :enabled?'设置或修改后用 admin 和新密码登录，播放器订阅不受影响；多次登录失败会临时限制登录来源。'
+  :'设置后需用 admin 登录，播放器订阅不受影响；多次登录失败会临时限制登录来源。';
 }
 function renderPublicBase(cfg){
  const locked=Boolean(cfg.public_base_locked);
+ const current=locked?(cfg.public_base_env||''):(cfg.public_base_url||'');
  $('publicBaseUrl').disabled=locked;
  $('publicBaseUrl').placeholder=locked?'已由部署配置设置':'留空仅允许局域网访问';
- $('savePublicBase').disabled=locked;
+ // 与访问控制一致：原本无值且输入为空时，保存没有实际效果，禁用按钮。
+ $('savePublicBase').disabled=locked||(!current&&!$('publicBaseUrl').value.trim());
  $('publicBaseHint').textContent=locked
   ?'由部署配置 PUBLIC_BASE_URL 管理：已允许该域名（含端口）跨网络访问，并作为该域名访问时的订阅、节目单、台标与中继链接前缀；局域网访问仍使用局域网地址。'
   :'填写后仅该域名（含端口）可跨网络访问，并用于该域名访问时的订阅、节目单、台标与中继链接；局域网访问仍使用局域网地址。留空默认仅允许局域网访问，例如 https://iptv.example.com。';
@@ -1604,6 +1612,13 @@ $('editor').onsubmit=safely(async e=>{e.preventDefault();
  }finally{e.target.dataset.saving='false';}
 });
 let settingsDirty=false;
+let updatePlanDirty=false,probePlanDirty=false;
+function markPlanDirty(target){
+ const panel=target.closest('#schedule section');
+ if(!panel)return;
+ if(panel.contains($('defaultHours')))updatePlanDirty=true;
+ if(panel.contains($('probeScheduleMode')))probePlanDirty=true;
+}
 function probeModeChoice(cfg){
  return cfg.probe_mode==='pipeline'?'pipeline_dual':cfg.probe_mode==='continuous'?'continuous':'adaptive';
 }
@@ -1646,7 +1661,7 @@ function updateCriteriaFields(){
    input.disabled=unused;
  }
  const updatePreview=$('planPreview');
- if(!state||!settingsDirty){updatePreview.textContent='';}
+ if(!state||!settingsDirty||!updatePlanDirty){updatePreview.textContent='';}
  else{
    try{
      const rule=validateScheduleRule({mode:'interval',hours:readHoursField('defaultHours','更新间隔')},'更新计划','更新间隔');
@@ -1660,7 +1675,7 @@ function updateCriteriaFields(){
  $('probeHours').disabled=mode!=='interval';
  $('probeScheduleModeHint').textContent=mode==='times'?'按每周选定的日期与时间点自动检测全部线路。':mode==='off'?'关闭定时检测；仍可手动检测，更新后检测不受影响。':'按固定间隔循环自动检测全部线路。';
  const preview=$('probePlanPreview');
- if(!state||!settingsDirty||mode==='off'){preview.textContent='';return;}
+ if(!state||!settingsDirty||!probePlanDirty||mode==='off'){preview.textContent='';return;}
  try{
    const rule=validateScheduleRule(readProbeScheduleRule(),'定时检测计划','检测间隔');
    const next=nextRunPreview(rule);
@@ -1670,7 +1685,7 @@ function updateCriteriaFields(){
 function markSettingsDirty(){settingsDirty=true;$('saveStatus').textContent='有未保存的更改';}
 $('settings').addEventListener('input',event=>{
  if(event.target.form!==$('schedule'))return;
- markSettingsDirty();updateCriteriaFields();
+ markSettingsDirty();markPlanDirty(event.target);updateCriteriaFields();
 });
 function readPublicBase(){
  const base=$('publicBaseUrl').value.trim();
@@ -1681,7 +1696,7 @@ function readPublicBase(){
    throw new Error('对外访问地址应为 http(s):// 主机[:端口]，不含路径、参数或账号密码');
  return parsed.origin;
 }
-$('publicBaseUrl').oninput=()=>{$('publicBaseStatus').textContent='';};
+$('publicBaseUrl').oninput=()=>{$('publicBaseStatus').textContent='';renderPublicBase(state.settings);};
 $('publicBaseForm').onsubmit=safely(async e=>{
  e.preventDefault();
  const button=$('savePublicBase');
@@ -1699,16 +1714,16 @@ $('publicBaseForm').onsubmit=safely(async e=>{
 $('addProbeScheduleTime').onclick=()=>{
  const list=$('probeScheduleTimes');
  list.insertAdjacentHTML('beforeend',timeRowHTML('12:00',list.children.length+1));
- relabelTimeRows(list);markSettingsDirty();updateCriteriaFields();
+ relabelTimeRows(list);markSettingsDirty();probePlanDirty=true;updateCriteriaFields();
 };
 $('probeScheduleTimes').addEventListener('click',event=>{
  const button=event.target.closest('.time-remove');if(!button)return;
- button.closest('.time-row').remove();relabelTimeRows($('probeScheduleTimes'));markSettingsDirty();updateCriteriaFields();
+ button.closest('.time-row').remove();relabelTimeRows($('probeScheduleTimes'));markSettingsDirty();probePlanDirty=true;updateCriteriaFields();
 });
 document.querySelectorAll('[data-probe-weekdays]').forEach(button=>button.onclick=()=>{
  const work=button.dataset.probeWeekdays==='work';
  document.querySelectorAll('#probeScheduleDays input[name="probe_day"]').forEach(box=>{box.checked=work?Number(box.value)<5:true;});
- markSettingsDirty();updateCriteriaFields();
+ markSettingsDirty();probePlanDirty=true;updateCriteriaFields();
 });
 $('schedule').onsubmit=safely(async e=>{
  e.preventDefault();
@@ -1721,8 +1736,9 @@ $('schedule').onsubmit=safely(async e=>{
    const fields={hours:updateRule.mode==='off'?0:updateRule.hours,probe_schedule:probeSchedule,
      probe_mode:f.probe_mode.value,criteria:f.criteria.value,min_speed:+f.min_speed.value,min_height:+f.min_height.value,
      mode:f.mode.value,logo_beauty:f.logo_beauty.value,auto_probe:f.auto_probe.checked,relay_publish:f.relay_publish.checked};
-   settingsDirty=false;
-   try{await api('settings',fields);}catch(error){settingsDirty=true;throw error;}
+   const wasUpdateDirty=updatePlanDirty,wasProbeDirty=probePlanDirty;
+   settingsDirty=updatePlanDirty=probePlanDirty=false;
+   try{await api('settings',fields);}catch(error){settingsDirty=true;updatePlanDirty=wasUpdateDirty;probePlanDirty=wasProbeDirty;throw error;}
    await reload();
    if(!settingsDirty)$('saveStatus').textContent=state.settings.logo_beauty==='off'?'设置已保存 · 保留原图样式':'设置已保存 · 台标样式已生效';
  }finally{button.disabled=false;}

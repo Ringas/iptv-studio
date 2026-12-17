@@ -114,6 +114,9 @@ DATA_DIR=./data BIND=127.0.0.1 PORT=8788 python3 app.py
 | `IPTV_AUTH_WINDOW_SECONDS` | 管理台登录失败统计窗口，默认 `300` 秒；超出后临时返回 429 与 `Retry-After` |
 | `IPTV_MAX_CONNECTIONS` | 单机并发连接上限，默认 `128`；收听人数多或弱网客户端多时可调大（监听队列随之放大） |
 | `IPTV_REQUEST_TIMEOUT` | 单个连接的读写空闲超时（秒），默认 `30`；弱网环境可调大 |
+| `LAN_NO_PASSWORD` | 默认 `1`：局域网访问免密码。设为 `0` 后局域网访问管理台同样需要密码 |
+| `IPTV_PROBE_WORKERS` | 检测调度默认档位，`1`（默认）或 `2`；页面「检测方式」选择后以页面设置为准 |
+| `STUDIO_PREVIEW` | 内部预览标记：设为 `1` 时界面显示「预览模式」并暂停定时任务；常规部署无需设置 |
 
 已有本地环境可用 `start-local.command` 固定启动配置。它读取被 Git 忽略的 `.env.local`，其中需设置 `BIND`、`PORT`、`DATA_DIR`、`PYTHON_BIN`、`NODE_BIN`、`FFMPEG_BIN`。路径请填写本机实际绝对路径；该脚本要求原数据库已存在，避免误建空库。
 
@@ -147,6 +150,7 @@ DATA_DIR=./data BIND=127.0.0.1 PORT=8788 python3 app.py
 
 安全行为：
 - 被拒绝的请求只返回通用文案（网络访问被拒为 403「访问被拒绝」，缺少管理台凭据为 401「需要登录」，登录失败过多为 429「请求过多，请稍后重试」）；具体原因（未配置对外访问地址、Host 不匹配、未设置访问密码、认证信息无效、认证失败次数过多等）只写入服务端运行日志，便于排查但不向客户端暴露配置状态。
+- 关闭访问密码只能在局域网内操作：跨网络访问时留空保存会被拒绝（「仅允许在局域网内关闭访问密码」）；如需局域网也强制密码，可设 `LAN_NO_PASSWORD=0`。
 - 管理台认证失败按来源 IP 限速（默认窗口 300 秒内 5 次；可用 `IPTV_AUTH_MAX_FAILURES`、`IPTV_AUTH_WINDOW_SECONDS` 调整），命中后返回 429 与 `Retry-After`，并在窗口结束前不再校验密码，避免被爆破消耗 CPU；认证成功会清空该来源计数。经反向代理访问时来源 IP 是反向代理地址，攻击者可能暂时耗尽该来源的额度，此时可从局域网地址直接管理，或等待窗口过期；建议同时在反向代理层配置连接/请求限速与访问控制。
 - 响应统一带 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy: frame-ancestors 'none'; base-uri 'self'; object-src 'none'`、`Permissions-Policy`，并隐藏 `Server` 版本信息；请求体最大 256 KB（台标上传 2.8 MB）。HTTP 连接默认读写空闲超时 30 秒（`IPTV_REQUEST_TIMEOUT`），单机并发连接上限默认 128（`IPTV_MAX_CONNECTIONS`，超出时立即返回 503），均为照顾 HLS 与多观看者流量留有余量，可按键部署流量调整；登录限速只作用于管理台，不影响订阅、台标、节目单与中继分片请求。
 

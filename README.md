@@ -148,7 +148,7 @@ DATA_DIR=./data BIND=127.0.0.1 PORT=8788 python3 app.py
 ## 使用前须知
 
 - **镜像平台**：当前发布流程构建并验证 `linux/amd64` 镜像。ARM 设备不能直接视为已验证兼容，需自行评估源码运行或其他构建方案。
-- **访问权限**：默认仅允许局域网访问。在「设置与订阅 → 对外访问」填写对外访问地址后，仅 Host 与该地址匹配（域名与端口一致）的跨网络请求被放行，同时用于生成该域名下的链接；管理台跨网络访问必须先设置访问密码（账号 `admin`，至少 8 位）。`/live.m3u`、`/live.txt`、`/live.json`、`/guide.xml` 以及台标、中继不使用管理台密码鉴权，能访问该对外地址的人可直接获取，公网使用时须在反向代理或 VPN 层保护订阅接口。部署环境变量 `PUBLIC_BASE_URL` 等价于页面声明并锁定页面字段；`ALLOW_PUBLIC_ACCESS=1` 仅兼容放行任意 Host。
+- **访问权限**：默认仅允许局域网访问。在「设置与订阅 → 对外访问」填写对外访问地址后，仅 Host 与该地址匹配（域名与端口一致）的跨网络请求被放行，同时用于生成该域名下的链接；管理台跨网络访问必须先设置访问密码（账号 `admin`，至少 8 位）。`/live.m3u`、`/live.txt`、`/live.json`、`/guide.xml` 以及台标、中继不使用管理台密码鉴权，能访问该对外地址的人可直接获取，公网使用时须在反向代理或 VPN 层保护订阅接口。部署环境变量 `PUBLIC_BASE_URL` 与 `ADMIN_PASSWORD` 分别等价于页面「对外访问」与「访问密码」声明并锁定页面字段；`ALLOW_PUBLIC_ACCESS=1` 仅兼容放行任意 Host。
 - **安全加固**：未授权或被拒绝的请求只返回通用提示（「访问被拒绝」/「需要登录」/「请求过多，请稍后重试」），具体原因（未配置对外访问地址、Host 不匹配、未设置访问密码、认证失败、限速等）只写入服务端日志。管理台登录失败按来源 IP 限速（默认 5 次/5 分钟，支持 `IPTV_AUTH_MAX_FAILURES`、`IPTV_AUTH_WINDOW_SECONDS` 调整），响应附带 `Retry-After`；页面密码至少 8 位。默认响应包含 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Content-Security-Policy` 等安全头，隐藏服务器版本信息，并限制请求超时、请求体大小与并发连接数（默认超时 30 秒、并发 128，可用 `IPTV_REQUEST_TIMEOUT`、`IPTV_MAX_CONNECTIONS` 按流量调整）。
 - **检测协议**：自动检测支持 HTTP(S) HLS、HTTP-TS（udpxy 或直接返回 TS 的入口）、HTTP-FLV（直接返回 FLV 流的入口）、UDP/RTP 组播或单播、RTSP/RTMP 单播；非 HLS 线路由本机收包或 FFmpeg 限时采样，输出与 HLS 相同的测速、解码和直播推进证据。入口返回 TS 或 FLV 媒体流时会自动改用传输层探测器复测一次，并按 M3U 中的 VLC/Kodi 请求头（User-Agent、Referer、Origin）访问上游。
 - **上游提示**：聚合网关常用 HTTP 200 返回一段提示文案而不是清单。版权屏蔽、会员墙、频道下线会被单独归类，记为“未能验证”并保留原启停状态，不会当成废源；带“暂停 N 秒”字样的限流提示同时触发冷却。
