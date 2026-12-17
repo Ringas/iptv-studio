@@ -138,3 +138,11 @@ jobs:
           docker pull --platform linux/amd64 "$IMAGE:latest"
           python3 /tmp/verify-pulled.py "$IMAGE:latest"
           python3 scripts/smoke_image.py "$IMAGE:latest" /tmp/package-check/context
+      - name: 同步 Docker Hub 中文仓库说明
+        env:
+          # 需要具备 Read, Write, Delete 权限的个人访问令牌才能编辑仓库说明
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 scripts/docker_hub.py check
+          python3 scripts/docker_hub.py update
